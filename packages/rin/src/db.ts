@@ -1012,8 +1012,14 @@ export function markCorrectionsAsked(client: DrizzleDb, about: Topic, correction
     .run();
 }
 
-export function writeSelfEditClaimed(client: DrizzleDb, edit: string): void {
-  client.update(rinSelfEdits).set({ status: "installing" }).where(eq(rinSelfEdits.edit, edit)).run();
+export function writeSelfEditClaimed(client: DrizzleDb, edit: string): boolean {
+  const claimed = client
+    .update(rinSelfEdits)
+    .set({ status: "installing" })
+    .where(and(eq(rinSelfEdits.edit, edit), eq(rinSelfEdits.status, "pending")))
+    .returning({ edit: rinSelfEdits.edit })
+    .get();
+  return claimed !== undefined;
 }
 
 export function writeSelfEditSettled(
@@ -1021,12 +1027,14 @@ export function writeSelfEditSettled(
   edit: string,
   outcome: string,
   detail?: string,
-): void {
-  client
+): boolean {
+  const settled = client
     .update(rinSelfEdits)
     .set({ status: outcome, ...(detail === undefined ? {} : { detail }) })
-    .where(eq(rinSelfEdits.edit, edit))
-    .run();
+    .where(and(eq(rinSelfEdits.edit, edit), inArray(rinSelfEdits.status, ["pending", "installing"])))
+    .returning({ edit: rinSelfEdits.edit })
+    .get();
+  return settled !== undefined;
 }
 
 export function upsertInboxTurn(

@@ -23,7 +23,7 @@ import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CORE_TYPES, OptionIdSchema, RecordRefused, action, actionName, actionRef, agent as agentAddress, owner, record, recordId } from "@niwa-labs/core";
-import type { Address, Caller, HandlerContext, JournalReader, RecordType, StoredRecord } from "@niwa-labs/core";
+import type { Address, Caller, HandlerContext, JournalReader, OperationId, RecordType, StoredRecord } from "@niwa-labs/core";
 import { AGENT, COCKPIT_MODULE, plugin, trigger } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginApi } from "@niwa-labs/plugin";
 import { z } from "zod";
@@ -293,7 +293,9 @@ export function rinPlugin(options: RinOptions): Plugin {
     const journal = (): JournalReader | undefined => api.journal?.();
 
     const requireHandler = (caller: Caller): void => {
-      if (caller.kind !== "handler") throw new RinRefusal("not-rin", "only Rin handlers perform internal transitions");
+      if (caller.kind !== "handler" || !String(caller.handler).startsWith("rin/")) {
+        throw new RinRefusal("not-rin", "only Rin handlers perform internal transitions");
+      }
     };
 
     const rinInternalNotice = actionRef("rin.internal.notice", {
@@ -356,7 +358,7 @@ export function rinPlugin(options: RinOptions): Plugin {
         z.object({ kind: z.literal("claimed"), data: SelfEditClaimed.schema }),
         z.object({ kind: z.literal("settled"), data: SelfEditSettled.schema }),
       ]),
-      output: z.void(),
+      output: z.object({ applied: z.boolean() }),
     });
 
     api.action(
@@ -470,14 +472,17 @@ export function rinPlugin(options: RinOptions): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           requireHandler(ctx.caller);
-          ctx.db.transaction((tx) => {
+          return ctx.db.transaction((tx) => {
             if (input.kind === "claimed") {
+              const applied = writeSelfEditClaimed(tx.client, input.data.edit);
+              if (!applied) return { applied: false };
               tx.emit(SelfEditClaimed, input.data);
-              writeSelfEditClaimed(tx.client, input.data.edit);
-            } else {
-              tx.emit(SelfEditSettled, input.data);
-              writeSelfEditSettled(tx.client, input.data.edit, input.data.outcome, input.data.detail);
+              return { applied: true };
             }
+            const applied = writeSelfEditSettled(tx.client, input.data.edit, input.data.outcome, input.data.detail);
+            if (!applied) return { applied: false };
+            tx.emit(SelfEditSettled, input.data);
+            return { applied: true };
           });
         },
       }),
@@ -1433,7 +1438,12 @@ export function rinPlugin(options: RinOptions): Plugin {
       outcome: Exclude<Verdict, "confirmed"> | "installed" | "failed" | "unknown",
       detail?: string,
     ) => {
-      await ctx.call(rinInternalSelf, { kind: "settled", data: { edit: item.edit, plugin: item.plugin, outcome, ...(detail === undefined ? {} : { detail }) } });
+      const res = await ctx.call(
+        rinInternalSelf,
+        { kind: "settled", data: { edit: item.edit, plugin: item.plugin, outcome, ...(detail === undefined ? {} : { detail }) } },
+        { operationId: `rin:self:${item.edit}:settled` as OperationId },
+      );
+      if (!res.applied) return;
       await tellEdit(ctx, { name: item.plugin, hash: item.hash, outcome, detail });
     };
 
@@ -1442,7 +1452,12 @@ export function rinPlugin(options: RinOptions): Plugin {
       item: { readonly edit: string; readonly plugin: string; readonly module: string; readonly hash: string },
     ) => {
       if (selfEdit === "off") return settleSelfEdit(ctx, item, "cancelled", "Self-editing is disabled on this host");
-      await ctx.call(rinInternalSelf, { kind: "claimed", data: { edit: item.edit, plugin: item.plugin, hash: item.hash } });
+      const claim = await ctx.call(
+        rinInternalSelf,
+        { kind: "claimed", data: { edit: item.edit, plugin: item.plugin, hash: item.hash } },
+        { operationId: `rin:self:${item.edit}:claimed` as OperationId },
+      );
+      if (!claim.applied) return;
       const installed = await ctx.outcome(pluginInstall, { plugin: item.plugin, module: item.module, hash: item.hash });
       switch (installed.status) {
         case "completed": return settleSelfEdit(ctx, item, "installed");
