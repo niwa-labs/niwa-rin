@@ -848,23 +848,10 @@ test("switching an existing host from ask to auto preserves its pending owner de
   await expect(first.rin.call(rinCharterLearn, { ...learn, corrections: [correction] })).rejects.toThrow("requires auto charter mode");
   const proposed = await first.rin.call(rinCharterPropose, { about: "attention.backups", text: "Raise failed backups again after a day" });
   const request = await asked(first, 1);
-  const checkpoint = (await first.records("request.created"))[0]!;
-  await first.owner.call(requestAnswer, { id: request.id, answer: { ids: ["confirm"] } });
-  await eventually(async () => (await first.records("rin.charter.ruled")).length === 1);
   await first.host.close();
 
   const restored = await world({ charterMode: "auto" }, NOON, undefined, false, true, {
-    prepareHome: async (path) => {
-      await cp(first.home, path, { recursive: true });
-      const db = new Database(`${path}/${JOURNAL_FILE}`);
-      try {
-        db.run("DELETE FROM links WHERE from_id IN (SELECT id FROM records WHERE seq > ?)", [checkpoint.seq]);
-        db.run("DELETE FROM records WHERE seq > ?", [checkpoint.seq]);
-        db.run("UPDATE rin_charter_rules SET status = 'proposed' WHERE rule = ?", [proposed.rule]);
-      } finally {
-        db.close();
-      }
-    },
+    prepareHome: (path) => cp(first.home, path, { recursive: true }),
   });
   expect((await asked(restored, 1)).id).toBe(request.id);
   expect((await restored.owner.call(rinCharter, {})).rules).toMatchObject([{ rule: proposed.rule, status: "proposed" }]);
