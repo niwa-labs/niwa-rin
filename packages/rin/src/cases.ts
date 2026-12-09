@@ -9,7 +9,7 @@ import type { z } from "zod";
 
 import { CaseClosed, CaseTracked, rinCaseClose, rinCaseList, rinCaseTrack } from "./case-records.ts";
 import type { CaseId, CaseSignal } from "./case-records.ts";
-import { findOpenCasesByRequest, findOpenCasesByTurn, getCase, listOpenCases, projectRecords } from "./db.ts";
+import { findOpenCasesByRequest, findOpenCasesByTurn, getCase, listOpenCases, writeCaseClosed, writeCaseTracked, writeOccasionEnded } from "./db.ts";
 import type { CaseRow } from "./db.ts";
 import { OccasionEnded } from "./records.ts";
 
@@ -72,8 +72,9 @@ export function installCases(api: PluginApi, dependencies: Cases) {
       const id = makeId(String(ctx.operationId));
       ctx.db.transaction((tx) => {
         if (getCase(tx.client, id) === undefined) {
-          const rec = tx.emit(CaseTracked, { ...input, case: id, by });
-          projectRecords(tx.client, [rec]);
+          const data = { ...input, case: id, by };
+          const rec = tx.emit(CaseTracked, data);
+          writeCaseTracked(tx.client, data, rec);
         }
       });
       return { case: id };
@@ -89,8 +90,13 @@ export function installCases(api: PluginApi, dependencies: Cases) {
         const item = getCase(tx.client, input.case);
         if (item === undefined) throw unknownCase(input.case);
         if (item.status === "open") {
-          const recs = tx.emitAll<Closing>(closing({ ...input, by }));
-          projectRecords(tx.client, recs);
+          const closedData = { ...input, by };
+          const recs = tx.emitAll<Closing>(closing(closedData));
+          writeCaseClosed(tx.client, closedData, recs[0]!.at);
+          const ended = recs[1];
+          if (ended !== undefined) {
+            writeOccasionEnded(tx.client, OccasionEnded.schema.parse(ended.data), ended);
+          }
         }
       });
       return { case: input.case };

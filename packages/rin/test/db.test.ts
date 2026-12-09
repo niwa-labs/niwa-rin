@@ -1,9 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { cp } from "node:fs/promises";
 import { z } from "zod";
 
-import { JOURNAL_FILE, NotSent, action, actionRef, grant, principalOf } from "@niwa-labs/core";
+import { NotSent, action, actionRef, grant, principalOf } from "@niwa-labs/core";
 import type { Address, Caller } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import { AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
@@ -20,16 +18,15 @@ import {
   rinCases,
   rinCharterRules,
   rinCorrections,
+  rinInbox as rinInboxTable,
   rinNotices,
   rinOccasions,
   rinPresence,
-  rinSyncState,
 } from "../src/db.ts";
 import { rinPlugin } from "../src/plugin.ts";
 import {
   rinAttend,
   rinAttention,
-  rinCharter,
   rinCharterPropose,
   rinContext,
   rinCorrect,
@@ -77,9 +74,8 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => {});
 });
 
-async function setupHost(opts: { database?: ":memory:"; prepareHome?: (path: string) => Promise<void> } = {}) {
+async function setupHost(opts: { database?: ":memory:" } = {}) {
   const home = await tempHome();
-  await opts.prepareHome?.(home.path);
   const clock = testClock(NOON);
   const host = createNiwa({
     home: home.path,
@@ -168,7 +164,7 @@ test("rin migrations register cleanly and write domain entities atomically onto 
   await w.owner.call(rinNotice, { key: "ci:main", kind: "ci", text: "Main failed again" });
   expect(w.host.db.client.select().from(rinOccasions).all()[0]?.count).toBe(2);
 
-  // Check inbox join & decision projection
+  // Check rin_inbox table & decision update
   await w.owner.call(writeRef("agents"), {
     type: "agent.turn.queued",
     data: { agent: "rin", turn: "fact-111111", kind: "fact", author: { kind: "niwa", by: "tasks" }, text: "Task 1 done" },
@@ -177,6 +173,7 @@ test("rin migrations register cleanly and write domain entities atomically onto 
     type: "agent.turn.queued",
     data: { agent: "rin", turn: "fact-222222", kind: "fact", author: { kind: "niwa", by: "tasks" }, text: "Task 2 done" },
   });
+  expect(w.host.db.client.select().from(rinInboxTable).all()).toHaveLength(2);
   expect((await w.rin.call(rinInbox, {})).turns.map((t) => t.turn)).toEqual(["fact-222222", "fact-111111"]);
 
   const attended = await w.rin.call(rinAttend, {
@@ -193,7 +190,7 @@ test("rin migrations register cleanly and write domain entities atomically onto 
   expect(w.host.db.client.select().from(rinAttentionItems).all()).toHaveLength(1);
   expect(w.host.db.client.select().from(rinAttentionSaid).all()).toHaveLength(1);
 
-  // Check charter & presence projections
+  // Check charter & presence tables
   await w.owner.call(rinCorrect, { about: "tone", what: "Keep updates concise" });
   await w.owner.call(rinCharterPropose, { about: "tone", text: "Keep updates to two lines" });
   expect(w.host.db.client.select().from(rinCorrections).all()).toHaveLength(1);
@@ -209,50 +206,4 @@ test("rin migrations register cleanly and write domain entities atomically onto 
   await w.owner.call(rinCaseClose, { case: tracked.case });
   expect((await w.owner.call(rinCaseList, {})).cases).toEqual([]);
   expect((await w.owner.call(rinAttention, {})).items).toHaveLength(1);
-});
-
-test("startup sync backfills pre-existing journal rows when rin tables are empty or truncated", async () => {
-  const first = await setupHost();
-  await first.rin.call(rinCaseTrack, { subject: "Verify deploy", expected: "Green check", due: NOON + 60_000 });
-  await first.owner.call(rinNotice, { key: "deploy:1", kind: "deploy", text: "Deploy pending" });
-  await eventually(() => first.told.length >= 1);
-  await first.owner.call(rinCorrect, { about: "tone", what: "Stay concise" });
-  await first.owner.call(rinCharterPropose, { about: "tone", text: "Stay concise" });
-  await first.host.close();
-
-  // Simulate pre-migration journal by dropping Rin's tables & migration row before restart.
-  const backfilled = await setupHost({
-    prepareHome: async (path) => {
-      await cp(first.home, path, { recursive: true });
-      const db = new Database(`${path}/${JOURNAL_FILE}`);
-      try {
-        db.run("DELETE FROM schema_migrations WHERE plugin = 'rin'");
-        for (const table of [
-          "rin_sync_state",
-          "rin_cases",
-          "rin_notices",
-          "rin_occasions",
-          "rin_attention_decisions",
-          "rin_attention_items",
-          "rin_attention_said",
-          "rin_corrections",
-          "rin_charter_rules",
-          "rin_self_edits",
-          "rin_self_installed",
-          "rin_presence",
-          "rin_conversation_messages",
-        ]) {
-          db.run(`DROP TABLE IF EXISTS ${table}`);
-        }
-      } finally {
-        db.close();
-      }
-    },
-  });
-
-  expect((await backfilled.owner.call(rinCaseList, {})).cases).toHaveLength(1);
-  expect((await backfilled.owner.call(rinAttention, {})).occasions).toHaveLength(1);
-  expect((await backfilled.owner.call(rinCharter, {})).rules).toHaveLength(1);
-  expect((await backfilled.owner.call(rinCharter, {})).corrections).toHaveLength(1);
-  expect(backfilled.host.db.client.select().from(rinSyncState).all()).toHaveLength(1);
 });

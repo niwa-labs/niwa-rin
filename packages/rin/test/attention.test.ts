@@ -1,27 +1,49 @@
-// Rin's attention without a host: when a decision reaches the owner, what an occasion is, what waits for him.
+// Rin's attention: quiet hours, safety ceiling, routing, occasions, and Drizzle attention state.
 
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { drizzle } from "drizzle-orm/bun-sqlite";
 
 import {
   DEFAULT_CEILING,
-  briefingText,
   ceilingLeft,
-  foldAttention,
   inQuietHours,
   insistRefusal,
-  pendingAbout,
-  noticeOf,
   quietEnds,
   repeatRefusal,
   routeOf,
-  type Row,
 } from "../src/attention.ts";
+import {
+  RIN_MIGRATIONS,
+  applyCommittedRecord,
+  findOpenOccasionByKey,
+  findPendingAbout,
+  getAttentionItem,
+  getOccasion,
+  hasPresentedAbout,
+  listBriefingText,
+  writeAttentionBrought,
+  writeAttentionDismissed,
+  writeAttentionHeld,
+  writeAttentionSending,
+  writeOccasionEnded,
+  writeOccasionOpened,
+  writeOccasionRepeated,
+} from "../src/db.ts";
 import type { Decision, Subject } from "../src/records.ts";
 
 const HOUR = 3_600_000;
 /** A moment in the local time of the machine, as the quiet hours are read. */
 const local = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute).getTime();
 const QUIET = { from: "23:00", to: "08:00" };
+
+function openTestDb() {
+  const sqlite = new Database(":memory:");
+  for (const m of RIN_MIGRATIONS) {
+    if (m.sql !== undefined) sqlite.exec(m.sql);
+  }
+  return { client: drizzle(sqlite), close: () => sqlite.close() };
+}
 
 describe("quiet hours", () => {
   test("hours that cross midnight hold on both sides of it", () => {
@@ -88,163 +110,181 @@ describe("routing a decision", () => {
   });
 });
 
-/** The rows of a journal, numbered in order. */
-function rows(...given: Array<[string, unknown, number?]>): Row[] {
-  return given.map(([type, data, at], index) => ({ type, data, at: at ?? index * 1000, seq: index + 1 }));
-}
-
-const rin = { kind: "niwa" as const, by: "test" };
 const occ = "occ-00000000a1";
 const item = "att-00000000b1";
 const ci: Subject = { kind: "occasion", occasion: occ };
 
 describe("occasions", () => {
   test("a key that holds is one occasion: a repeat is counted, not opened again", () => {
-    const state = foldAttention(
-      rows(
-        ["rin.occasion.opened", { notice: "fixture", occasion: occ, key: "ci:pr-101", kind: "ci", text: "CI is red on PR 101", from: rin }],
-        ["rin.occasion.repeated", { notice: "fixture", occasion: occ, key: "ci:pr-101", text: "CI is red on PR 101 again", from: rin }],
-        ["rin.occasion.repeated", { notice: "fixture", occasion: occ, key: "ci:pr-101", text: "CI is red on PR 101 again", from: rin }],
-      ),
-    );
-    expect(state.occasions.get(occ)?.count).toBe(3);
-    expect(noticeOf(state, { key: "ci:pr-101" })).toEqual({ kind: "repeat", occasion: occ });
-    expect(noticeOf(state, { key: "ci:pr-102" })).toEqual({ kind: "open" });
-    expect(noticeOf(state, { key: "ci:pr-101", ends: true })).toEqual({ kind: "end", occasion: occ });
-    expect(noticeOf(state, { key: "ci:pr-102", ends: true })).toEqual({ kind: "none" });
+    const db = openTestDb();
+    try {
+      writeOccasionOpened(db.client, { notice: "n-1", occasion: occ, key: "ci:pr-101", kind: "ci", text: "CI is red on PR 101" }, { at: 1000, seq: 1 });
+      writeOccasionRepeated(db.client, { notice: "n-2", occasion: occ, key: "ci:pr-101", text: "CI is red on PR 101 again" }, { at: 2000, seq: 2 });
+      writeOccasionRepeated(db.client, { notice: "n-3", occasion: occ, key: "ci:pr-101", text: "CI is red on PR 101 again" }, { at: 3000, seq: 3 });
+
+      expect(getOccasion(db.client, occ)?.count).toBe(3);
+      expect(findOpenOccasionByKey(db.client, "ci:pr-101")?.occasion).toBe(occ);
+      expect(findOpenOccasionByKey(db.client, "ci:pr-102")).toBeUndefined();
+    } finally {
+      db.close();
+    }
   });
 
-  test("once it ended, the same key opens a new occasion", () => {
-    const state = foldAttention(
-      rows(
-        ["rin.occasion.opened", { notice: "fixture", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red", from: rin }],
-        ["rin.occasion.ended", { notice: "fixture", occasion: occ, key: "ci:pr-101", from: rin }],
-      ),
-    );
-    expect(noticeOf(state, { key: "ci:pr-101" })).toEqual({ kind: "open" });
+  test("once it ended, the same key has no open occasion", () => {
+    const db = openTestDb();
+    try {
+      writeOccasionOpened(db.client, { notice: "n-1", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red" }, { at: 1000, seq: 1 });
+      writeOccasionEnded(db.client, { notice: "n-2", occasion: occ, key: "ci:pr-101" }, { at: 2000, seq: 2 });
+      expect(findOpenOccasionByKey(db.client, "ci:pr-101")).toBeUndefined();
+    } finally {
+      db.close();
+    }
   });
 
-  test("what she held about an occasion that ended is dropped by the end record alone, not brought up", () => {
-    const state = foldAttention(
-      rows(
-        ["rin.occasion.opened", { notice: "fixture", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red", from: rin }],
-        ["rin.attention.held", { item, subject: ci, text: "PR 101 is red", until: "contact", why: "next-contact" }],
-        ["rin.occasion.ended", { notice: "fixture", occasion: occ, key: "ci:pr-101", from: rin }],
-      ),
-    );
-    expect(state.items.get(item)?.status).toBe("dropped");
-    expect(briefingText(state)).toBe("");
+  test("what she held about an occasion that ended is dropped by the end alone, not brought up", () => {
+    const db = openTestDb();
+    try {
+      writeOccasionOpened(db.client, { notice: "n-1", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red" }, { at: 1000, seq: 1 });
+      writeAttentionHeld(db.client, { item, subject: ci, text: "PR 101 is red", until: "contact", why: "next-contact" }, { at: 2000, seq: 2 });
+      writeOccasionEnded(db.client, { notice: "n-2", occasion: occ, key: "ci:pr-101" }, { at: 3000, seq: 3 });
+      expect(getAttentionItem(db.client, item)?.status).toBe("dropped");
+      expect(listBriefingText(db.client)).toBe("");
+    } finally {
+      db.close();
+    }
   });
 
   test("what is held after its occasion ended is dropped at once", () => {
-    const state = foldAttention(
-      rows(
-        ["rin.occasion.opened", { notice: "fixture", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red", from: rin }],
-        ["rin.occasion.ended", { notice: "fixture", occasion: occ, key: "ci:pr-101", from: rin }],
-        ["rin.attention.held", { item, subject: ci, text: "PR 101 is red", until: "contact", why: "undelivered" }],
-      ),
-    );
-    expect(state.items.get(item)?.status).toBe("dropped");
-    expect(briefingText(state)).toBe("");
+    const db = openTestDb();
+    try {
+      writeOccasionOpened(db.client, { notice: "n-1", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red" }, { at: 1000, seq: 1 });
+      writeOccasionEnded(db.client, { notice: "n-2", occasion: occ, key: "ci:pr-101" }, { at: 2000, seq: 2 });
+      writeAttentionHeld(db.client, { item, subject: ci, text: "PR 101 is red", until: "contact", why: "undelivered" }, { at: 3000, seq: 3 });
+      expect(getAttentionItem(db.client, item)?.status).toBe("dropped");
+      expect(listBriefingText(db.client)).toBe("");
+    } finally {
+      db.close();
+    }
   });
 
   test("what was on its way when its occasion ended is dropped by an explicit drop", () => {
-    const state = foldAttention(
-      rows(
-        ["rin.occasion.opened", { notice: "fixture", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red", from: rin }],
-        ["rin.attention.sending", { item, subject: ci, text: "PR 101 is red" }],
-        ["rin.occasion.ended", { notice: "fixture", occasion: occ, key: "ci:pr-101", from: rin }],
-        ["rin.attention.dropped", { item, occasion: occ }],
-      ),
-    );
-    expect(state.items.get(item)?.status).toBe("dropped");
+    const db = openTestDb();
+    try {
+      writeOccasionOpened(db.client, { notice: "n-1", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red" }, { at: 1000, seq: 1 });
+      writeAttentionSending(db.client, { item, subject: ci, text: "PR 101 is red" }, { at: 2000, seq: 2 });
+      writeOccasionEnded(db.client, { notice: "n-2", occasion: occ, key: "ci:pr-101" }, { at: 3000, seq: 3 });
+      applyCommittedRecord(db.client, {
+        id: "rec-4" as never,
+        type: "rin.attention.dropped" as never,
+        data: { item, occasion: occ },
+        at: 4000 as never,
+        seq: 4 as never,
+      });
+      expect(getAttentionItem(db.client, item)?.status).toBe("dropped");
+    } finally {
+      db.close();
+    }
   });
 });
 
 describe("raising something again", () => {
-  const said = foldAttention(
-    rows(
-      ["rin.occasion.opened", { notice: "fixture", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red", from: rin }],
-      ["rin.attention.said", { item, subject: ci, text: "PR 101 is red", channel: "telegram.send" }],
-    ),
-  );
-
   test("saying again what was said now is refused: it is insisting", () => {
-    expect(repeatRefusal(said, ci)).toContain("insist");
-    expect(repeatRefusal(foldAttention([]), ci)).toBeUndefined();
+    expect(repeatRefusal(true)).toContain("insist");
+    expect(repeatRefusal(false)).toBeUndefined();
   });
 
-  const held = ["rin.attention.held", { item, subject: ci, text: "PR 101 is red", until: "contact", why: "next-contact" }] as [string, unknown];
-
   test("what only waits was not told yet: a new decision takes its place, and there is nothing to insist on", () => {
-    const waiting = foldAttention(rows(held));
-    expect(repeatRefusal(waiting, ci)).toBeUndefined();
-    expect(pendingAbout(waiting, ci)?.item).toBe(item);
-    const rule = "rule-00000000c1";
-    expect(insistRefusal(waiting, ci, rule, new Set([rule]))).toContain("not told");
+    const db = openTestDb();
+    try {
+      writeAttentionHeld(db.client, { item, subject: ci, text: "PR 101 is red", until: "contact", why: "next-contact" }, { at: 1000, seq: 1 });
+      expect(hasPresentedAbout(db.client, ci)).toBe(false);
+      expect(findPendingAbout(db.client, ci)).toBe(item);
+      expect(insistRefusal(false, "rule-00000000c1", "ruled")).toContain("not told");
+    } finally {
+      db.close();
+    }
   });
 
   test("what was brought up, or is on its way, counts as told, also after he waved it away", () => {
-    const rule = "rule-00000000c1";
-    const brought = foldAttention(rows(held, ["rin.attention.brought", { items: [item], contact: { kind: "message", message: "msg-000001" } }]));
-    expect(repeatRefusal(brought, ci)).toContain("insist");
-    expect(insistRefusal(brought, ci, rule, new Set([rule]))).toBeUndefined();
-    expect(pendingAbout(brought, ci)).toBeUndefined();
-    const dismissed = foldAttention(rows(held, ["rin.attention.brought", { items: [item], contact: { kind: "message", message: "msg-000001" } }], ["rin.attention.dismissed", { item }]));
-    expect(repeatRefusal(dismissed, ci)).toContain("insist");
-    const sending = foldAttention(rows(["rin.attention.sending", { item, subject: ci, text: "PR 101 is red" }]));
-    expect(repeatRefusal(sending, ci)).toContain("insist");
-    const unsure = foldAttention(rows(["rin.attention.sending", { item, subject: ci, text: "x" }], ["rin.attention.unsure", { item, subject: ci, text: "x", why: "cut off" }]));
-    expect(unsure.items.get(item)?.status).toBe("unsure");
-    expect(repeatRefusal(unsure, ci)).toContain("insist");
+    const db = openTestDb();
+    try {
+      writeAttentionHeld(db.client, { item, subject: ci, text: "PR 101 is red", until: "contact", why: "next-contact" }, { at: 1000, seq: 1 });
+      writeAttentionBrought(db.client, { items: [item], contact: { kind: "message", message: "msg-000001" } }, 2);
+      expect(hasPresentedAbout(db.client, ci)).toBe(true);
+      expect(findPendingAbout(db.client, ci)).toBeUndefined();
+      expect(repeatRefusal(true)).toContain("insist");
+      expect(insistRefusal(true, "rule-00000000c1", "ruled")).toBeUndefined();
+
+      writeAttentionDismissed(db.client, item);
+      expect(hasPresentedAbout(db.client, ci)).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 
   test("what was not sent is not told: held again, it can be said", () => {
-    const back = foldAttention(rows(["rin.attention.sending", { item, subject: ci, text: "x" }], held));
-    expect(repeatRefusal(back, ci)).toBeUndefined();
+    const db = openTestDb();
+    try {
+      writeAttentionSending(db.client, { item, subject: ci, text: "x" }, { at: 1000, seq: 1 });
+      writeAttentionHeld(db.client, { item, subject: ci, text: "x", until: "contact", why: "undelivered" }, { at: 2000, seq: 2 });
+      expect(hasPresentedAbout(db.client, ci)).toBe(false);
+    } finally {
+      db.close();
+    }
   });
 
   test("insisting needs a confirmed rule of the charter and something told before", () => {
     const rule = "rule-00000000c1";
-    expect(insistRefusal(said, ci, rule, new Set([rule]))).toBeUndefined();
-    expect(insistRefusal(said, ci, undefined, new Set([rule]))).toContain("rule");
-    expect(insistRefusal(said, ci, rule, new Set())).toContain("confirmed");
-    const other: Subject = { kind: "occasion", occasion: "occ-00000000a2" };
-    expect(insistRefusal(said, other, rule, new Set([rule]))).toContain("not told");
+    expect(insistRefusal(true, rule, "ruled")).toBeUndefined();
+    expect(insistRefusal(true, undefined, "ruled")).toContain("rule");
+    expect(insistRefusal(true, rule, "proposed")).toContain("confirmed");
+    expect(insistRefusal(false, rule, "ruled")).toContain("not told");
   });
 });
 
 describe("the briefing", () => {
   test("lists what waits for the next contact, with how often its occasion came up", () => {
-    const state = foldAttention(
-      rows(
-        ["rin.occasion.opened", { notice: "fixture", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red", from: rin }],
-        ["rin.occasion.repeated", { notice: "fixture", occasion: occ, key: "ci:pr-101", text: "red", from: rin }],
-        ["rin.attention.held", { item, subject: ci, text: "PR 101 has been red all night", until: "contact", why: "next-contact" }],
-        ["rin.attention.held", { item: "att-00000000b2", subject: { kind: "turn", turn: "fact-abcdef" }, text: "The review task is done", until: "quiet-end", why: "quiet-hours" }],
-      ),
-    );
-    expect(briefingText(state)).toBe(["- PR 101 has been red all night (came up 2 times)", "- The review task is done"].join("\n"));
+    const db = openTestDb();
+    try {
+      writeOccasionOpened(db.client, { notice: "n-1", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red" }, { at: 1000, seq: 1 });
+      writeOccasionRepeated(db.client, { notice: "n-2", occasion: occ, key: "ci:pr-101", text: "red" }, { at: 2000, seq: 2 });
+      writeAttentionHeld(db.client, { item, subject: ci, text: "PR 101 has been red all night", until: "contact", why: "next-contact" }, { at: 3000, seq: 3 });
+      writeAttentionHeld(db.client, { item: "att-00000000b2", subject: { kind: "turn", turn: "fact-abcdef" }, text: "The review task is done", until: "quiet-end", why: "quiet-hours" }, { at: 4000, seq: 4 });
+
+      expect(listBriefingText(db.client)).toBe([
+        "- PR 101 has been red all night (came up 2 times)",
+        "- The review task is done",
+      ].join("\n"));
+    } finally {
+      db.close();
+    }
   });
 
   test("what an attach brought up stays in the briefing of that attach", () => {
-    const state = foldAttention(
-      rows(
-        ["rin.attention.held", { item, subject: ci, text: "PR 101 is red", until: "contact", why: "next-contact" }],
-        ["agent.attached", { agent: "rin", session: "claude s1", cwd: "/w" }],
-        ["rin.attention.brought", { items: [item], contact: { kind: "attach", session: "claude s1" } }],
-      ),
-    );
-    expect(briefingText(state)).toBe("- PR 101 is red");
-    const later = foldAttention([
-      ...rows(
-        ["rin.attention.held", { item, subject: ci, text: "PR 101 is red", until: "contact", why: "next-contact" }],
-        ["agent.attached", { agent: "rin", session: "claude s1", cwd: "/w" }],
-        ["rin.attention.brought", { items: [item], contact: { kind: "attach", session: "claude s1" } }],
-        ["agent.attached", { agent: "rin", session: "claude s2", cwd: "/w" }],
-      ),
-    ]);
-    expect(briefingText(later)).toBe("");
+    const db = openTestDb();
+    try {
+      writeAttentionHeld(db.client, { item, subject: ci, text: "PR 101 is red", until: "contact", why: "next-contact" }, { at: 1000, seq: 1 });
+      applyCommittedRecord(db.client, {
+        id: "rec-2" as never,
+        type: "agent.attached" as never,
+        data: { agent: "rin", session: "claude s1", cwd: "/w" },
+        at: 2000 as never,
+        seq: 2 as never,
+      });
+      writeAttentionBrought(db.client, { items: [item], contact: { kind: "attach", session: "claude s1" } }, 3);
+      expect(listBriefingText(db.client)).toBe("- PR 101 is red");
+
+      applyCommittedRecord(db.client, {
+        id: "rec-4" as never,
+        type: "agent.attached" as never,
+        data: { agent: "rin", session: "claude s2", cwd: "/w" },
+        at: 4000 as never,
+        seq: 4 as never,
+      });
+      expect(listBriefingText(db.client)).toBe("");
+    } finally {
+      db.close();
+    }
   });
 });
 

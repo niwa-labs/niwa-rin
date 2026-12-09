@@ -41,7 +41,9 @@ import {
   DEFAULT_CEILING,
   DEFAULT_QUIET,
   inQuietHours,
+  insistRefusal,
   quietEnds,
+  repeatRefusal,
   routeOf,
   sayNow,
 } from "./attention.ts";
@@ -53,6 +55,7 @@ import { RIN_AGENT, rinDefinition } from "./character.ts";
 import type { Core } from "./character.ts";
 import {
   RIN_MIGRATIONS,
+  applyCommittedRecord,
   countSaidInWindow,
   findDueCorrections,
   findLearnedRule,
@@ -81,10 +84,22 @@ import {
   listRules,
   listSelfHistory,
   listWorkingNow,
+  needsCommitSync,
   openOccasionCount,
-  projectRecords,
   ruledRuleCount,
-  syncRinDb,
+  updateCharterRuleStatus,
+  writeAttentionDecision,
+  writeAttentionDismissed,
+  writeAttentionHeld,
+  writeAttentionSending,
+  writeCharterLearned,
+  writeCharterProposed,
+  writeCorrection,
+  writeOccasionEnded,
+  writeOccasionIgnored,
+  writeOccasionOpened,
+  writeOccasionRepeated,
+  writeSelfEditProposed,
 } from "./db.ts";
 import {
   AttentionBrought,
@@ -268,18 +283,12 @@ export function rinPlugin(options: RinOptions): Plugin {
     // Her page in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "rin", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
 
-    let synced = false;
-    const ensureSynced = (client: DrizzleDb): void => {
-      if (synced) return;
-      syncRinDb(client);
-      synced = true;
-    };
-
     api.onCommit((records) => {
-      if (!api.db.open || records.length === 0) return;
+      if (!api.db.open) return;
+      const relevant = records.filter(needsCommitSync);
+      if (relevant.length === 0) return;
       api.db.transaction((tx) => {
-        ensureSynced(tx.client);
-        projectRecords(tx.client, records);
+        for (const record of relevant) applyCommittedRecord(tx.client, record);
       });
     });
 
@@ -309,9 +318,6 @@ export function rinPlugin(options: RinOptions): Plugin {
     // The clock of the host, once it serves.
     let clock: (() => number) | undefined;
     api.service((ctx) => {
-      api.db.transaction((tx) => {
-        ensureSynced(tx.client);
-      });
       clock = () => ctx.now();
       return () => {
         clock = undefined;
@@ -364,14 +370,17 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     // ---- occasions -----------------------------------------------------------------------------------------
 
-    /** Resolve a notice against Rin's indexed DB state and emit atomically or via a handler step. */
-    const noticeEmit = <T>(
+    /** Decide the occasion transition for a notice without duplicating action vs handler logic. */
+    const planNotice = (
       client: DrizzleDb,
       input: { key: string; kind: string; text: string; ends?: boolean },
       from: TurnAuthor,
       seed: string,
-      emit: <R>(type: RecordType<R>, data: R, key: string) => T,
-    ): { result: { occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" }; emitted?: T } => {
+    ): {
+      result: { occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" };
+      write?: (emit: <R>(type: RecordType<R>, data: R, key: string) => StoredRecord, target: DrizzleDb) => void;
+      emitStep?: (emit: <R>(type: RecordType<R>, data: R, key: string) => Promise<StoredRecord>) => Promise<StoredRecord>;
+    } => {
       const existing = findNotice(client, seed);
       if (existing !== undefined) {
         return { result: { status: existing.status, ...(existing.occasion === undefined ? {} : { occasion: existing.occasion }) } };
@@ -380,23 +389,37 @@ export function rinPlugin(options: RinOptions): Plugin {
       const data = { key: input.key, notice: seed, text: input.text, from };
       if (input.ends === true) {
         if (openOccasion === undefined) {
-          return { result: { status: "none" }, emitted: emit(OccasionIgnored, { key: input.key, notice: seed }, "ignore") };
+          const ignored = { key: input.key, notice: seed };
+          return {
+            result: { status: "none" },
+            write: (emit, target) => writeOccasionIgnored(target, ignored, emit(OccasionIgnored, ignored, "ignore")),
+            emitStep: (emit) => emit(OccasionIgnored, ignored, "ignore"),
+          };
         }
+        const ended = { ...data, occasion: openOccasion.occasion };
+        const key = `end-${openOccasion.occasion}`;
         return {
           result: { occasion: openOccasion.occasion, status: "ended" },
-          emitted: emit(OccasionEnded, { ...data, occasion: openOccasion.occasion }, `end-${openOccasion.occasion}`),
+          write: (emit, target) => writeOccasionEnded(target, ended, emit(OccasionEnded, ended, key)),
+          emitStep: (emit) => emit(OccasionEnded, ended, key),
         };
       }
       if (openOccasion !== undefined) {
+        const repeated = { ...data, occasion: openOccasion.occasion };
+        const key = `repeat-${openOccasion.occasion}`;
         return {
           result: { occasion: openOccasion.occasion, status: "repeated" },
-          emitted: emit(OccasionRepeated, { ...data, occasion: openOccasion.occasion }, `repeat-${openOccasion.occasion}`),
+          write: (emit, target) => writeOccasionRepeated(target, repeated, emit(OccasionRepeated, repeated, key)),
+          emitStep: (emit) => emit(OccasionRepeated, repeated, key),
         };
       }
       const occasion = idOf("occ", seed);
+      const opened = { ...data, occasion, kind: input.kind };
+      const key = `open-${occasion}`;
       return {
         result: { occasion, status: "opened" },
-        emitted: emit(OccasionOpened, { ...data, occasion, kind: input.kind }, `open-${occasion}`),
+        write: (emit, target) => writeOccasionOpened(target, opened, emit(OccasionOpened, opened, key)),
+        emitStep: (emit) => emit(OccasionOpened, opened, key),
       };
     };
 
@@ -406,8 +429,8 @@ export function rinPlugin(options: RinOptions): Plugin {
       from: TurnAuthor,
       seed: string,
     ): Promise<{ occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" }> => {
-      const planned = noticeEmit(api.db.client, input, from, seed, emit);
-      if (planned.emitted !== undefined) await planned.emitted;
+      const planned = planNotice(api.db.client, input, from, seed);
+      if (planned.emitStep !== undefined) await planned.emitStep(emit);
       return planned.result;
     };
 
@@ -419,9 +442,11 @@ export function rinPlugin(options: RinOptions): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           if (isCaseKey(input.key)) throw new RinRefusal("unknown", "tracked cases use rin.case actions");
+          const from = authorOf(ctx.caller);
+          const seed = String(ctx.operationId);
           return ctx.db.transaction((tx) => {
-            const planned = noticeEmit(tx.client, input, authorOf(ctx.caller), String(ctx.operationId), (type, data) => tx.emit(type, data));
-            if (planned.emitted !== undefined) projectRecords(tx.client, [planned.emitted]);
+            const planned = planNotice(tx.client, input, from, seed);
+            planned.write?.((type, data) => tx.emit(type, data), tx.client);
             return planned.result;
           });
         },
@@ -532,36 +557,40 @@ export function rinPlugin(options: RinOptions): Plugin {
             return ctx.db.transaction((tx) => {
               if (!known(tx.client, input.subject)) throw new RinRefusal("unknown", "there is no such occasion that holds, or turn of hers");
               const presented = hasPresentedAbout(tx.client, input.subject);
-              if ((input.decision === "now" || input.decision === "next-contact") && presented) {
-                throw new RinRefusal("already-said", "this was already told to the owner: to raise it again, insist by a confirmed rule of the charter");
+              if (input.decision === "now" || input.decision === "next-contact") {
+                const refused = repeatRefusal(presented);
+                if (refused !== undefined) throw new RinRefusal("already-said", refused);
               }
               if (input.decision === "insist") {
-                if (input.rule === undefined) throw new RinRefusal("insist", "insisting names the rule of the charter it rests on");
-                if (getRule(tx.client, input.rule)?.status !== "ruled") throw new RinRefusal("insist", `"${input.rule}" is not a confirmed rule of the charter`);
-                if (!presented) throw new RinRefusal("insist", "the owner was not told this before: say it, do not insist");
+                const ruleStatus = input.rule === undefined ? undefined : getRule(tx.client, input.rule)?.status;
+                const refused = insistRefusal(presented, input.rule, ruleStatus);
+                if (refused !== undefined) throw new RinRefusal("insist", refused);
               }
-              const decided = tx.emit(AttentionDecided, {
+              const decidedData = {
                 subject: input.subject,
                 decision: input.decision,
                 ...(input.text === undefined ? {} : { text: input.text }),
                 ...(input.rule === undefined ? {} : { rule: input.rule }),
-              });
+              };
+              const decided = tx.emit(AttentionDecided, decidedData);
+              writeAttentionDecision(tx.client, decidedData, decided);
               const said = getSaidWindowTimestamps(tx.client, decided.at, ceiling.windowMs);
               const route = routeOf(input.decision, { at: decided.at, quiet, ceiling, said });
               if (route.kind === "keep" || input.text === undefined) {
-                projectRecords(tx.client, [decided]);
                 return { decision: input.decision, outcome: "kept" as const };
               }
               // A decision about what already waits takes the place of the one that waits: one thing, one message.
               const item = findPendingAbout(tx.client, input.subject) ?? idOf("att", String(ctx.operationId));
               const rule = input.decision === "insist" && input.rule !== undefined ? { rule: input.rule } : {};
               if (route.kind === "say") {
-                const sending = tx.emit(AttentionSending, { item, subject: input.subject, text: input.text, ...rule });
-                projectRecords(tx.client, [decided, sending]);
+                const sendingData = { item, subject: input.subject, text: input.text, ...rule };
+                const sending = tx.emit(AttentionSending, sendingData);
+                writeAttentionSending(tx.client, sendingData, sending);
                 return { decision: input.decision, outcome: "sending" as const, item };
               }
-              const held = tx.emit(AttentionHeld, { item, subject: input.subject, text: input.text, until: route.until, why: route.why, ...rule });
-              projectRecords(tx.client, [decided, held]);
+              const heldData = { item, subject: input.subject, text: input.text, until: route.until, why: route.why, ...rule };
+              const held = tx.emit(AttentionHeld, heldData);
+              writeAttentionHeld(tx.client, heldData, held);
               return { decision: input.decision, outcome: "held" as const, item, why: route.why, ...(route.until === "quiet-end" ? { until: route.at } : {}) };
             });
           }),
@@ -825,14 +854,15 @@ export function rinPlugin(options: RinOptions): Plugin {
           }
           const correction = idOf("cor", String(ctx.operationId));
           ctx.db.transaction((tx) => {
-            const rec = tx.emit(Corrected, {
+            const data = {
               correction,
               about: input.about,
               what: input.what,
               by: who === "owner" ? owner : agentAddress(RIN_AGENT),
               ...(input.source === undefined ? {} : { source: input.source }),
-            });
-            projectRecords(tx.client, [rec]);
+            };
+            const rec = tx.emit(Corrected, data);
+            writeCorrection(tx.client, data, { recordId: String(rec.id), at: rec.at, seq: rec.seq });
           });
           return { correction };
         },
@@ -851,15 +881,17 @@ export function rinPlugin(options: RinOptions): Plugin {
             const item = getAttentionItem(tx.client, input.item);
             if (item === undefined) throw new RinRefusal("unknown", `there is no item "${input.item}"`);
             const dismissed = tx.emit(AttentionDismissed, { item: input.item, ...(input.reason === undefined ? {} : { reason: input.reason }) });
+            writeAttentionDismissed(tx.client, input.item);
             const kind = item.subjectKind === "occasion" ? getOccasion(tx.client, item.subjectId)?.kind : undefined;
-            const corrected = tx.emit(Corrected, {
+            const correctedData = {
               correction,
               about: kind === undefined ? "attention" : `attention.${kind}`,
               what: `The owner waved away what you told him: "${firstLine(item.text)}"${input.reason === undefined ? "" : `, saying: ${input.reason}`}`,
-              by: { kind: "niwa", by: "rin.attention.dismiss" },
+              by: { kind: "niwa", by: "rin.attention.dismiss" } as const,
               source: String(dismissed.id),
-            });
-            projectRecords(tx.client, [dismissed, corrected]);
+            };
+            const corrected = tx.emit(Corrected, correctedData);
+            writeCorrection(tx.client, correctedData, { recordId: String(corrected.id), at: corrected.at, seq: corrected.seq });
           });
           return { item: input.item, correction };
         },
@@ -1002,11 +1034,11 @@ export function rinPlugin(options: RinOptions): Plugin {
                 { type: CharterProposed, data: proposal },
                 { type: CharterRuled, data: { rule, about: input.about, by: owner } },
               ]);
-              projectRecords(tx.client, recs);
+              writeCharterProposed(tx.client, proposal, recs[0]!, "ruled");
               return { rule, status: "ruled" as const };
             }
             const rec = tx.emit(CharterProposed, proposal);
-            projectRecords(tx.client, [rec]);
+            writeCharterProposed(tx.client, proposal, rec, "proposed");
             return { rule, status: "proposed" as const };
           });
         },
@@ -1047,10 +1079,11 @@ export function rinPlugin(options: RinOptions): Plugin {
           const existing = findLearnedRule(tx.client, input.about, input.preference);
           if (existing !== undefined) return { rule: existing.rule, status: "learned" as const };
           try {
-            const rec = tx.emit(CharterLearned, {
-              rule, about: input.about, preference: input.preference, basis: input.basis, evidence: [...evidence.values()], by: { kind: "agent", id: RIN_AGENT },
-            });
-            projectRecords(tx.client, [rec]);
+            const learnedData = {
+              rule, about: input.about, preference: input.preference, basis: input.basis, evidence: [...evidence.values()], by: { kind: "agent" as const, id: RIN_AGENT as "rin" },
+            };
+            const rec = tx.emit(CharterLearned, learnedData);
+            writeCharterLearned(tx.client, learnedData, rec);
           } catch (error) {
             if (!(error instanceof RecordRefused) || error.code !== "learned-exists") throw error;
             const winner = findLearnedRule(tx.client, input.about, input.preference);
@@ -1103,8 +1136,9 @@ export function rinPlugin(options: RinOptions): Plugin {
           return ctx.db.transaction((tx) => {
             const again = getSelfEdit(tx.client, edit);
             if (again !== undefined) return { edit, hash: again.hash };
-            const rec = tx.emit(SelfEditProposed, { edit, plugin: input.plugin, module: input.module, hash, why: input.why, mode: selfEdit });
-            projectRecords(tx.client, [rec]);
+            const proposal = { edit, plugin: input.plugin, module: input.module, hash, why: input.why, mode: selfEdit };
+            const rec = tx.emit(SelfEditProposed, proposal);
+            writeSelfEditProposed(tx.client, proposal, rec);
             return { edit, hash };
           });
         },
@@ -1173,8 +1207,8 @@ export function rinPlugin(options: RinOptions): Plugin {
           ctx.db.transaction((tx) => {
             const rule = getRule(tx.client, input.rule);
             if (rule === undefined) throw new RinRefusal("unknown", `"${input.rule}" is not a rule of the charter`);
-            const rec = tx.emit(CharterRetired, { rule: input.rule, about: rule.about, ...(input.reason === undefined ? {} : { reason: input.reason }) });
-            projectRecords(tx.client, [rec]);
+            tx.emit(CharterRetired, { rule: input.rule, about: rule.about, ...(input.reason === undefined ? {} : { reason: input.reason }) });
+            updateCharterRuleStatus(tx.client, input.rule, "retired");
           });
           return { rule: input.rule };
         },

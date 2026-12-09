@@ -853,6 +853,7 @@ test("switching an existing host from ask to auto preserves its pending owner de
       try {
         db.run("DELETE FROM links WHERE from_id IN (SELECT id FROM records WHERE seq > ?)", [checkpoint.seq]);
         db.run("DELETE FROM records WHERE seq > ?", [checkpoint.seq]);
+        db.run("UPDATE rin_charter_rules SET status = 'proposed' WHERE rule = ?", [proposed.rule]);
       } finally {
         db.close();
       }
@@ -1167,6 +1168,8 @@ for (const [boundary, mode, expected] of [
       try {
         db.run("DELETE FROM links WHERE from_id IN (SELECT id FROM records WHERE seq > ?)", [checkpoint.seq]);
         db.run("DELETE FROM records WHERE seq > ?", [checkpoint.seq]);
+        db.run("UPDATE rin_self_edits SET status = 'installing', detail = NULL WHERE edit = ?", [proposed.edit]);
+        if (boundary !== "receipt") db.run("DELETE FROM rin_self_installed");
       } finally {
         db.close();
       }
