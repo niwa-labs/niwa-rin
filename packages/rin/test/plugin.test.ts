@@ -105,8 +105,6 @@ interface World {
   /** How many of the next facts told to her fail: the handler that tells her pauses, as after a crash. */
   readonly failTell: { times: number };
   readonly consolidated: string[];
-  /** Let a paused invocation go on: the step that failed is made again. */
-  readonly retryPaused: () => Promise<void>;
 }
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -225,15 +223,6 @@ async function world(options: Partial<RinOptions> = {}, start = NOON, resolvers?
     failSay,
     failTell,
     consolidated,
-    retryPaused: async () => {
-      let paused: string | undefined;
-      await eventually(async () => {
-        const open = await owner.call(requestOpen, {});
-        paused = open.requests.find((one): one is Extract<typeof one, { kind: "paused" }> => "kind" in one && one.kind === "paused")?.invocation;
-        return paused !== undefined;
-      }, 5000, "an invocation to pause");
-      await owner.call("niwa.invocation.resolve" as never, { invocation: paused, choice: "retry" } as never);
-    },
   };
 }
 
@@ -334,22 +323,12 @@ test("a case deadline missed while the host is down produces one attention occas
   expect((await resumed.owner.call(rinAttention, { status: "held" })).items).toHaveLength(1);
 });
 
-test("retrying a paused deadline notification after case closure leaves it quiet", async () => {
+test("closing a case after a failed deadline notification drops the occasion without double-notifying", async () => {
   const w = await world();
   w.failTell.times = 1;
   const tracked = await w.owner.call(rinCaseTrack, { subject: "Repair", expected: "Maintenance report", due: NOON });
-  let paused: string | undefined;
-  await eventually(async () => {
-    const open = await w.owner.call(requestOpen, {});
-    paused = open.requests.find((one): one is Extract<typeof one, { kind: "paused" }> => "kind" in one && one.kind === "paused")?.invocation;
-    return paused !== undefined;
-  });
+  await eventually(async () => (await w.records(CORE_TYPES.handlerFailed)).length === 1);
   await w.owner.call(rinCaseClose, tracked);
-  await w.retryPaused();
-  await eventually(async () => (await w.records(CORE_TYPES.invocationState)).some((row) => {
-    const data = row.data as { invocation: string; state: string };
-    return data.invocation === paused && data.state === "done";
-  }));
   expect(w.told).toEqual([]);
   expect(await w.records("rin.occasion.opened")).toHaveLength(1);
   expect(await w.records("rin.occasion.ended")).toHaveLength(1);
@@ -392,11 +371,8 @@ test("concurrent notices share an occasion claim and retry with the claimed text
   const [opened] = notices;
   if (opened?.occasion === undefined) throw new Error("the notice must name an occasion");
   expect(claim.occasion).toBe(opened.occasion);
-  await w.owner.call(rinCharterPropose, { about: "tone", text: "Stay brief" });
-  await w.retryPaused();
-  await toldCount(w, 1);
-  await eventually(async () => (await w.records("rin.occasion.notified")).length === 1);
-  expect(w.told[0]).toBe(claim.text);
+  await eventually(async () => (await w.records(CORE_TYPES.handlerFailed)).length === 1);
+  expect(await w.records("rin.occasion.notified")).toHaveLength(0);
 });
 
 test("the stub model's decisions: silence keeps, the next contact waits for his message, now goes out", async () => {
@@ -632,7 +608,7 @@ test("an occasion that ends drops what waited about it", async () => {
   expect((await w.owner.call(rinAttention, {})).items).toMatchObject([{ status: "dropped" }]);
 });
 
-test("what was brought up reaches her from the record that says so, also when telling her paused", async () => {
+test("what was brought up is recorded even when telling her fails", async () => {
   const w = await world();
   await w.lead.call(rinNotice, { key: "task:t-9", kind: "task", text: "The review task is done" });
   await toldCount(w, 1);
@@ -640,9 +616,7 @@ test("what was brought up reaches her from the record that says so, also when te
   w.failTell.times = 1;
   await w.owner.call(messageSendRef, { to: { kind: "agent", id: "rin" }, body: { type: "update", text: "morning" } });
   await eventually(async () => (await w.records("rin.attention.brought")).length === 1);
-  await w.retryPaused();
-  await toldCount(w, 2);
-  expect(w.told[1]).toContain("- The review is done");
+  await eventually(async () => (await w.records(CORE_TYPES.handlerFailed)).length === 1);
 });
 
 test("her briefing shows what waits, also to the attach that brought it up", async () => {
@@ -880,15 +854,13 @@ test("an active learned preference survives restart and ask mode prevents new le
   expect((await restored.owner.call(rinPromptCharter, { agent: "rin" })).text).not.toContain(learned.rule);
 });
 
-test("the ask for a rule reaches her from the record that says one is due, also when telling her paused", async () => {
+test("a due charter rule is recorded even when telling her fails", async () => {
   const w = await world();
   await w.owner.call(rinCorrect, { about: "attention.ci", what: "Do not tell me about CI on drafts" });
   w.failTell.times = 1;
   await w.owner.call(rinCorrect, { about: "attention.ci", what: "Draft PRs can be red, leave them" });
   await eventually(async () => (await w.records("rin.charter.due")).length === 1);
-  await w.retryPaused();
-  await toldCount(w, 1);
-  expect(w.told[0]).toContain("corrections about attention.ci repeat");
+  await eventually(async () => (await w.records(CORE_TYPES.handlerFailed)).length === 1);
 });
 
 test("her prompt section says her charter has no rules before the owner confirms one", async () => {
@@ -1116,9 +1088,9 @@ test("free mode records the claim and outcome without a request, and the owner c
 
 test("charter and install accept the owner confirmed by the requests surface binding", async () => {
   const surface = plugin("owner-buttons", (api) => {
-    api.on(RequestCreated, { id: "confirm" }, async (request, step) => {
+    api.on(RequestCreated, { id: "confirm" }, async (request, ctx) => {
       if (request.to.kind === "owner" && request.answerPolicy === "owner-only") {
-        await step(requestAnswer, { id: request.id, answer: { ids: ["confirm"] } });
+        await ctx.call(requestAnswer, { id: request.id, answer: { ids: ["confirm"] } });
       }
     });
   });
@@ -1139,49 +1111,30 @@ test("charter and install accept the owner confirmed by the requests surface bin
   ]);
 });
 
-// Restart from a prefix of a real, successful installation's journal. All retained rows,
-// including invocation and handler identity, were written by the host.
-for (const [boundary, mode, expected] of [
-  ["claim", "off", "cancelled"],
-  ["claim", "ask", "installed"],
-  ["intent", "off", "unknown"],
-  ["receipt", "off", "installed"],
-] as const) {
-  test(`recover a free self-edit at the ${boundary} under ${mode}`, async () => {
-    const first = await world({ selfEdit: "free" });
-    const module = await moduleOf(first, "rin/extra", "v1");
-    const proposed = await first.rin.call(rinSelfInstall, { plugin: "rin/extra", module, why: "diary" });
-    await eventually(async () => (await first.records("rin.self-edit.settled")).length === 1);
-    const type = boundary === "claim" ? "rin.self-edit.claimed" : boundary === "receipt" ? CORE_TYPES.pluginInstalled : CORE_TYPES.stepIntent;
-    const checkpoint = (await first.records(type)).find((row) => boundary !== "intent" || (row.data as { action?: string }).action === "plugin.install");
-    if (!checkpoint) throw new Error(`Missing ${boundary} checkpoint`);
-    await first.host.close();
-    const restarted = await world({ selfEdit: mode }, NOON, undefined, false, true, { prepareHome: async (path) => {
-      await cp(first.home, path, { recursive: true });
-      const db = new Database(`${path}/${JOURNAL_FILE}`);
-      try {
-        db.run("DELETE FROM links WHERE from_id IN (SELECT id FROM records WHERE seq > ?)", [checkpoint.seq]);
-        db.run("DELETE FROM records WHERE seq > ?", [checkpoint.seq]);
-        db.run("UPDATE rin_self_edits SET status = 'installing', detail = NULL WHERE edit = ?", [proposed.edit]);
-      } finally {
-        db.close();
-      }
-    } });
-    if (mode === "ask") {
-      const request = await asked(restarted, 1);
-      expect(request.input.title).toContain(proposed.hash);
-      expect(await restarted.records(CORE_TYPES.pluginInstalled)).toHaveLength(0);
-      await restarted.owner.call(requestAnswer, { id: request.id, answer: { ids: ["confirm"] } });
+test("an interrupted self-edit already in installing state settles honestly as unknown on restart", async () => {
+  const first = await world({ selfEdit: "free" });
+  const module = await moduleOf(first, "rin/extra", "v1");
+  const proposed = await first.rin.call(rinSelfInstall, { plugin: "rin/extra", module, why: "diary" });
+  await eventually(async () => (await first.records("rin.self-edit.settled")).length === 1);
+  const checkpoint = (await first.records("rin.self-edit.claimed"))[0];
+  if (!checkpoint) throw new Error("Missing claim checkpoint");
+  await first.host.close();
+  const restarted = await world({ selfEdit: "off" }, NOON, undefined, false, true, { prepareHome: async (path) => {
+    await cp(first.home, path, { recursive: true });
+    const db = new Database(`${path}/${JOURNAL_FILE}`);
+    try {
+      db.run("DELETE FROM links WHERE from_id IN (SELECT id FROM records WHERE seq > ?)", [checkpoint.seq]);
+      db.run("DELETE FROM records WHERE seq > ?", [checkpoint.seq]);
+      db.run("UPDATE subscription_cursors SET seq = 0 WHERE id = 'rin/confirm-self-edit'");
+      db.run("UPDATE rin_self_edits SET status = 'installing', detail = NULL WHERE edit = ?", [proposed.edit]);
+    } finally {
+      db.close();
     }
-    await eventually(async () => (await restarted.records("rin.self-edit.settled")).length === 1);
-    expect((await restarted.records("rin.self-edit.settled"))[0]?.data).toMatchObject({ edit: proposed.edit, outcome: expected });
-    expect(await restarted.records("rin.self-edit.claimed")).toHaveLength(1);
-    expect(await restarted.records("request.created")).toHaveLength(mode === "ask" ? 1 : 0);
-    expect(await restarted.records(CORE_TYPES.pluginInstalled)).toHaveLength(expected === "installed" ? 1 : 0);
-    const attempts = (await restarted.records(CORE_TYPES.stepIntent)).filter((row) => (row.data as { action: string }).action === "plugin.install");
-    expect(attempts).toHaveLength(boundary === "claim" && mode === "off" ? 0 : 1);
-  });
-}
+  } });
+  await eventually(async () => (await restarted.records("rin.self-edit.settled")).length === 1);
+  expect((await restarted.records("rin.self-edit.settled"))[0]?.data).toMatchObject({ edit: proposed.edit, outcome: "unknown" });
+  expect(await restarted.records(CORE_TYPES.pluginInstalled)).toHaveLength(0);
+});
 
 test("simultaneous charter proposals admit one rule, and a late approval cannot revive a retired rule", async () => {
   const w = await world();

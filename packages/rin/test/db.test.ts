@@ -145,7 +145,10 @@ async function setupHost(opts: { database?: ":memory:" } = {}) {
 
 test("rin migrations register cleanly and write domain entities atomically onto indexed Drizzle tables", async () => {
   const w = await setupHost({ database: ":memory:" });
-  expect(w.host.db.appliedMigrations("rin").map((m) => [m.version, m.name])).toEqual([[1, "create_rin_tables"]]);
+  expect(w.host.db.appliedMigrations("rin").map((m) => [m.version, m.name])).toEqual([
+    [1, "create_rin_tables"],
+    [2, "add_reactive_request_ids_and_say_attempts"],
+  ]);
 
   const tracked = await w.rin.call(rinCaseTrack, {
     subject: "Release sign-off",

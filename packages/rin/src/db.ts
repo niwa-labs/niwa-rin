@@ -194,12 +194,14 @@ export const rinCharterRules = sqliteTable(
     byJson: text("by_json"),
     learningJson: text("learning_json"),
     learningPreference: text("learning_preference"),
+    requestId: text("request_id"),
     at: integer("at").notNull(),
     seq: integer("seq").notNull(),
   },
   (table) => [
     index("rin_charter_rules_status_seq_idx").on(table.status, table.seq),
     index("rin_charter_rules_about_status_idx").on(table.about, table.status),
+    index("rin_charter_rules_request_idx").on(table.requestId),
   ],
 );
 
@@ -214,14 +216,20 @@ export const rinSelfEdits = sqliteTable(
     mode: text("mode").notNull(),
     status: text("status").notNull(),
     detail: text("detail"),
+    requestId: text("request_id"),
     at: integer("at").notNull(),
     seq: integer("seq").notNull(),
   },
   (table) => [
     index("rin_self_edits_seq_idx").on(table.seq),
     index("rin_self_edits_plugin_hash_idx").on(table.plugin, table.hash),
+    index("rin_self_edits_request_idx").on(table.requestId),
   ],
 );
+
+export const rinSayAttempts = sqliteTable("rin_say_attempts", {
+  item: text("item").primaryKey(),
+});
 
 export const rinPresence = sqliteTable(
   "rin_presence",
@@ -429,6 +437,21 @@ CREATE TABLE IF NOT EXISTS rin_conversation_messages (
 );
 CREATE INDEX IF NOT EXISTS rin_conversation_conv_seq_idx ON rin_conversation_messages (conversation, seq);
 CREATE INDEX IF NOT EXISTS rin_conversation_turn_idx ON rin_conversation_messages (sender, turn);
+`,
+  },
+  {
+    version: 2,
+    name: "add_reactive_request_ids_and_say_attempts",
+    sql: `
+ALTER TABLE rin_charter_rules ADD COLUMN request_id TEXT;
+CREATE INDEX IF NOT EXISTS rin_charter_rules_request_idx ON rin_charter_rules (request_id);
+
+ALTER TABLE rin_self_edits ADD COLUMN request_id TEXT;
+CREATE INDEX IF NOT EXISTS rin_self_edits_request_idx ON rin_self_edits (request_id);
+
+CREATE TABLE IF NOT EXISTS rin_say_attempts (
+  item TEXT PRIMARY KEY
+);
 `,
   },
 ];
@@ -1744,4 +1767,32 @@ export function listConversationMessages(
     at: row.at,
     ...(row.delivery === null ? {} : { delivery: row.delivery as Delivery }),
   }));
+}
+
+// ---- reactive confirmation & single-shot delivery helpers ---------------------------------------------------
+
+export function setCharterRuleRequest(client: DrizzleDb, rule: RuleId, requestId: string): void {
+  client.update(rinCharterRules).set({ requestId }).where(eq(rinCharterRules.rule, rule)).run();
+}
+
+export function findCharterRuleByRequest(client: DrizzleDb, requestId: string) {
+  return client.select().from(rinCharterRules).where(eq(rinCharterRules.requestId, requestId)).get();
+}
+
+export function setSelfEditRequest(client: DrizzleDb, edit: string, requestId: string): void {
+  client.update(rinSelfEdits).set({ requestId }).where(eq(rinSelfEdits.edit, edit)).run();
+}
+
+export function findSelfEditByRequest(client: DrizzleDb, requestId: string) {
+  return client.select().from(rinSelfEdits).where(eq(rinSelfEdits.requestId, requestId)).get();
+}
+
+export function claimSayAttempt(client: DrizzleDb, item: string): boolean {
+  const inserted = client
+    .insert(rinSayAttempts)
+    .values({ item })
+    .onConflictDoNothing()
+    .returning({ item: rinSayAttempts.item })
+    .all();
+  return inserted.length > 0;
 }

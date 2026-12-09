@@ -1,7 +1,7 @@
 import { AgentTurnReplied } from "@niwa-labs/agent/records";
 import type { TurnAuthor } from "@niwa-labs/agent/records";
 import { action, actionRef } from "@niwa-labs/core";
-import type { Caller, JournalReader, Step, StoredRecord } from "@niwa-labs/core";
+import type { Caller, HandlerContext, JournalReader, StoredRecord } from "@niwa-labs/core";
 import type { ActionDbTransaction, DrizzleDb, PluginApi } from "@niwa-labs/plugin";
 import { RequestAnswered } from "@niwa-labs/requests/records";
 import { SLEEP_NEEDS, SleepRequested, TimerSlept, timerSleepRequest } from "@niwa-labs/timer";
@@ -28,7 +28,7 @@ interface Cases {
   checkCaller: (caller: Caller) => TurnAuthor;
   makeId: (seed: string) => CaseId;
   unknownCase: (caseId: CaseId) => Error;
-  openOccasion: (step: Step, item: Tracked) => Promise<void>;
+  openOccasion: (ctx: HandlerContext, item: Tracked) => Promise<void>;
   endingOccasion: (id: CaseId, client?: DrizzleDb) => z.output<typeof OccasionEnded.schema> | undefined;
   requireHandler: (caller: Caller) => void;
 }
@@ -133,50 +133,50 @@ export function installCases(api: PluginApi, dependencies: Cases) {
     },
   }));
 
-  const closeFrom = async (item: CaseRow, record: StoredRecord, step: Step): Promise<void> => {
+  const closeFrom = async (item: CaseRow, record: StoredRecord, ctx: HandlerContext): Promise<void> => {
     if (closed(item.case)) return;
     const data: Closed = { case: item.case, by: moduleAuthor, signalRecord: String(record.id) };
-    await step(rinInternalCaseClose, data, { key: `close-${item.case}` });
+    await ctx.call(rinInternalCaseClose, data);
   };
-  const closeMatches = (step: Step, row: StoredRecord, matches: readonly CaseRow[]): Promise<void> => serially(async () => {
+  const closeMatches = (ctx: HandlerContext, row: StoredRecord, matches: readonly CaseRow[]): Promise<void> => serially(async () => {
     for (const item of matches) {
-      if (signalRecord(item.signal)?.id === row.id) await closeFrom(item, row, step);
+      if (signalRecord(item.signal)?.id === row.id) await closeFrom(item, row, ctx);
     }
   });
-  api.on(RequestAnswered, { id: "case-request-answered" }, (answer, step, row) =>
-    closeMatches(step, row, api.db.open ? findOpenCasesByRequest(api.db.client, answer.id) : []));
-  api.on(AgentTurnReplied, { id: "case-agent-replied" }, (reply, step, row) =>
-    closeMatches(step, row, api.db.open ? findOpenCasesByTurn(api.db.client, reply.turn, reply.agent) : []));
+  api.on(RequestAnswered, { id: "case-request-answered" }, (answer, ctx, row) =>
+    closeMatches(ctx, row, api.db.open ? findOpenCasesByRequest(api.db.client, answer.id) : []));
+  api.on(AgentTurnReplied, { id: "case-agent-replied" }, (reply, ctx, row) =>
+    closeMatches(ctx, row, api.db.open ? findOpenCasesByTurn(api.db.client, reply.turn, reply.agent) : []));
 
-  api.on(CaseTracked, { id: "case-deadline", requires: SLEEP_NEEDS }, (item, step) => serially(async () => {
+  api.on(CaseTracked, { id: "case-deadline", requires: SLEEP_NEEDS }, (item, ctx) => serially(async () => {
     if (closed(item.case)) return;
     const signal = signalRecord(item.signal);
     if (signal !== undefined) {
       const current = trackedById(item.case);
-      if (current !== undefined) await closeFrom(current, signal, step);
+      if (current !== undefined) await closeFrom(current, signal, ctx);
       return;
     }
-    await step(timerSleepRequest, { key: caseKey(item.case), at: item.due }, { key: "case-deadline" });
+    await ctx.call(timerSleepRequest, { key: caseKey(item.case), at: item.due });
   }));
 
-  api.on(TimerSlept, { id: "case-due" }, ({ key }, step, row) => {
+  api.on(TimerSlept, { id: "case-due" }, ({ key }, ctx, row) => {
     if (!isCaseKey(key)) return;
     return serially(async () => {
       const item = trackedById(key.slice(CASE_KEY_PREFIX.length));
       if (item === undefined || item.status === "closed" || row.at < item.due) return;
       // A typed answer may already be committed even if its handler hasn't run yet.
       const signal = signalRecord(item.signal);
-      if (signal !== undefined) await closeFrom(item, signal, step);
-      else await openOccasion(step, item);
+      if (signal !== undefined) await closeFrom(item, signal, ctx);
+      else await openOccasion(ctx, item);
     });
   });
-  api.on(CaseClosed, { id: "case-ended" }, (item, step, row) => serially(async () => {
+  api.on(CaseClosed, { id: "case-ended" }, (item, ctx, row) => serially(async () => {
     const key = caseKey(item.case);
     const reader = journal();
     if (reader?.find({ type: SleepRequested.name, field: "key", equals: key }).length &&
       !reader.find({ type: TimerSlept.name, field: "key", equals: key }).length) {
       // Settle the existing timer at closure. Its due handler sees the closed case and exits.
-      await step(timerSleepRequest, { key, at: row.at }, { key: "settle-timer" });
+      await ctx.call(timerSleepRequest, { key, at: row.at });
     }
   }));
 

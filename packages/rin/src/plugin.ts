@@ -22,8 +22,8 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CORE_TYPES, OptionIdSchema, RecordRefused, action, actionName, actionRef, agent as agentAddress, currentInvocation, owner, record, recordId } from "@niwa-labs/core";
-import type { Address, Caller, JournalReader, Outcome, RecordType, Step, StoredRecord } from "@niwa-labs/core";
+import { CORE_TYPES, OptionIdSchema, RecordRefused, action, actionName, actionRef, agent as agentAddress, owner, record, recordId } from "@niwa-labs/core";
+import type { Address, Caller, HandlerContext, JournalReader, RecordType, StoredRecord } from "@niwa-labs/core";
 import { AGENT, COCKPIT_MODULE, plugin, trigger } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginApi } from "@niwa-labs/plugin";
 import { z } from "zod";
@@ -33,7 +33,7 @@ import { DecisionMade, DecisionRevoked } from "@niwa-labs/delegate/records";
 import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/memory/records";
 import { Message as MessageEnvelope, MessageReceived, MessageSent } from "@niwa-labs/messages/records";
 import type { Message } from "@niwa-labs/messages/records";
-import { RequestAnswered, RequestCancelled, RequestCancelledRecord, RequestCreated, RequestExpired, RequestExpiredRecord, answeredBy, question, requestAsk } from "@niwa-labs/requests/records";
+import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, question, requestAsk } from "@niwa-labs/requests/records";
 import { timer } from "@niwa-labs/timer";
 import { RunFinished, RunRequested } from "@niwa-labs/workflow/records";
 
@@ -56,12 +56,15 @@ import type { Core } from "./character.ts";
 import { sessionNameOf } from "./presence.ts";
 import {
   RIN_MIGRATIONS,
+  claimSayAttempt,
   countSaidInWindow,
+  findCharterRuleByRequest,
   findDueCorrections,
   findLearnedRule,
   findNotice,
   findOpenOccasionByKey,
   findPendingAbout,
+  findSelfEditByRequest,
   getAttentionItem,
   getCorrection,
   getOccasion,
@@ -91,6 +94,8 @@ import {
   markPresenceClosed,
   openOccasionCount,
   ruledRuleCount,
+  setCharterRuleRequest,
+  setSelfEditRequest,
   updateCharterRuleStatus,
   updateConversationDelivery,
   upsertInboxTurn,
@@ -163,7 +168,7 @@ import {
   rinSelfHistory,
   rinSelfInstall,
 } from "./records.ts";
-import type { Contact, NoteChange, Subject, Topic } from "./records.ts";
+import type { Contact, NoteChange, RuleId, Subject, Topic } from "./records.ts";
 
 /** What the Rin plugin is made with. */
 export interface RinOptions {
@@ -234,26 +239,12 @@ const ruleQuestion = (text: string, about: string) => confirmQuestion("rin.chart
 /** How a question that only the owner's yes settles ended. */
 type Verdict = "confirmed" | "declined" | "cancelled" | "expired";
 
-/** Recover this handler's exact install without running module code again. */
-function recordedInstall(log: JournalReader, actor: Extract<Caller, { kind: "handler" }>, input: { plugin: string; module: string; hash: string }): Outcome<unknown> | undefined {
-  const own = (row: StoredRecord) => row.actor.kind === "handler" && row.actor.handler === actor.handler && row.actor.invocation === actor.invocation;
-  const intents = log.find({ type: CORE_TYPES.stepIntent, field: "invocation", equals: actor.invocation });
-  const intent = intents.findLast((row) => own(row) && (row.data as { key: string }).key === "install");
-  if (intent === undefined) return undefined;
-  const call = intent.data as { action: string; operationId: string; input: typeof input };
-  if (call.action !== pluginInstall.name || call.input.plugin !== input.plugin || call.input.module !== input.module || call.input.hash !== input.hash) {
-    return { status: "unknown" };
-  }
-  const receipt = log.get(recordId(`${call.operationId}/installed`));
-  if (receipt?.type === CORE_TYPES.pluginInstalled && own(receipt)) {
-    const saved = receipt.data as typeof input;
-    if (saved.plugin === input.plugin && saved.module === input.module && saved.hash === input.hash) return { status: "completed", value: undefined };
-    return { status: "unknown" };
-  }
-  const ended = log.find({ type: CORE_TYPES.stepOutcome, field: "invocation", equals: actor.invocation })
-    .findLast((row) => own(row) && row.seq > intent.seq && (row.data as { key: string }).key === "install");
-  const result = (ended?.data as { outcome: Outcome<unknown> } | undefined)?.outcome;
-  return result === undefined || result.status === "completed" ? { status: "unknown" } : result;
+/** Derive a confirmation verdict from a terminal request event. */
+function verdictOf(event: { readonly type: string; readonly data: unknown }): Verdict {
+  if (event.type === RequestCancelledRecord.name) return "cancelled";
+  if (event.type === RequestExpiredRecord.name) return "expired";
+  const answered = RequestAnswered.schema.parse(event.data);
+  return "ids" in answered.answer && answered.answer.ids[0] === CONFIRM ? "confirmed" : "declined";
 }
 
 /** A message the owner wrote to Rin: a contact, and his own words. */
@@ -558,18 +549,6 @@ export function rinPlugin(options: RinOptions): Plugin {
       ].filter((one) => one !== undefined).join("\n\n") || "Your charter has no rules yet.";
     };
 
-    /** Wait for the answer requests accepts through an authenticated owner connection. */
-    const askOwner = async (step: Step, asking: ReturnType<typeof confirmQuestion>, key: string): Promise<Verdict> => {
-      try {
-        const { answer } = answeredBy(await step(requestAsk, { to: owner, answerPolicy: "owner-only", ...asking }, { key }));
-        return "ids" in answer && answer.ids[0] === CONFIRM ? "confirmed" : "declined";
-      } catch (error) {
-        if (error instanceof RequestCancelled) return "cancelled";
-        if (error instanceof RequestExpired) return "expired";
-        throw error;
-      }
-    };
-
     // The clock of the host, once it serves.
     let clock: (() => number) | undefined;
     api.service((ctx) => {
@@ -690,12 +669,12 @@ export function rinPlugin(options: RinOptions): Plugin {
     );
 
     const notice = (
-      step: Step,
+      ctx: HandlerContext,
       input: { key: string; kind: string; text: string; ends?: boolean },
       from: TurnAuthor,
       seed: string,
     ): Promise<{ occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" }> =>
-      step(rinInternalNotice, { ...input, from, seed }, { key: idOf("notice", seed) });
+      ctx.call(rinInternalNotice, { ...input, from, seed });
 
     api.action(
       action(rinNotice, {
@@ -748,7 +727,7 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     // A new occasion reaches her inbox as a fact, with what she weighs before she decides. The plugin tells her,
     // not whoever noticed it: telling an agent is no right of theirs.
-    api.on(OccasionOpened, { concurrency: { by: (data) => data.key } }, async (data, step, stored) => {
+    api.on(OccasionOpened, { concurrency: { by: (data) => data.key } }, async (data, ctx, stored) => {
       if (!cases.hasOpenOccasion(data.key)) return;
       const occurrence = { key: data.key, occasion: data.occasion };
       const existing = getOccasion(api.db.client, data.occasion);
@@ -759,30 +738,30 @@ export function rinPlugin(options: RinOptions): Plugin {
         "",
         `Decide with rin.attend on { kind: "occasion", occasion: "${data.occasion}" }.`,
       ].join("\n");
-      const claimed = await step(rinInternalOccasion, { kind: "claimed", data: { ...occurrence, text } }, { key: "claim" });
+      const claimed = await ctx.call(rinInternalOccasion, { kind: "claimed", data: { ...occurrence, text } });
       if (claimed.refused !== undefined) {
         if (claimed.refused.code === "occasion-changed" || claimed.refused.code === "occasion-already-claimed") return;
         throw new Error(claimed.refused.reason);
       }
-      await step(agentNotify, { agent: RIN_AGENT, text }, { key: "notify" });
-      await step(rinInternalOccasion, { kind: "notified", data: occurrence }, { key: "notified" });
+      await ctx.call(agentNotify, { agent: RIN_AGENT, text });
+      await ctx.call(rinInternalOccasion, { kind: "notified", data: occurrence });
     });
 
     // An agent she leads that cannot be reached is an occasion; it ends when a turn reaches it again.
-    api.on(AgentTurnFailed, { id: "stuck-agent" }, async (data, step, stored) => {
+    api.on(AgentTurnFailed, { id: "stuck-agent" }, async (data, ctx, stored) => {
       if (data.agent === RIN_AGENT) return;
       const text = `A turn did not reach agent ${data.agent} (${data.status}): ${firstLine(data.reason)}`;
-      await notice(step, { key: `agent:${data.agent}:unreachable`, kind: "agent", text }, { kind: "niwa", by: "agents" }, String(stored.id));
+      await notice(ctx, { key: `agent:${data.agent}:unreachable`, kind: "agent", text }, { kind: "niwa", by: "agents" }, String(stored.id));
     });
-    api.on(AgentTurnDelivered, { id: "agent-reachable" }, async (data, step, stored) => {
+    api.on(AgentTurnDelivered, { id: "agent-reachable" }, async (data, ctx, stored) => {
       if (data.agent === RIN_AGENT) return;
       const text = `A turn reached agent ${data.agent} again.`;
-      await notice(step, { key: `agent:${data.agent}:unreachable`, kind: "agent", text, ends: true }, { kind: "niwa", by: "agents" }, String(stored.id));
+      await notice(ctx, { key: `agent:${data.agent}:unreachable`, kind: "agent", text, ends: true }, { kind: "niwa", by: "agents" }, String(stored.id));
     });
 
     // A workflow run she started that finished is an occasion: she learns its outcome without asking. Who started it
     // is who asked for it (the record of the request); the run's own start is written by the workflow module.
-    api.on(RunFinished, { id: "run-finished", requires: [RunFinished] }, async (data, step, stored) => {
+    api.on(RunFinished, { id: "run-finished", requires: [RunFinished] }, async (data, ctx, stored) => {
       const requested = journal()?.find({ type: RunRequested.name, field: "run", equals: data.run })[0];
       if (requested === undefined || whoIs(requested.actor) !== "rin") return;
       const asked = RunRequested.schema.safeParse(requested.data);
@@ -790,7 +769,7 @@ export function rinPlugin(options: RinOptions): Plugin {
       const label = asked.data.label ?? asked.data.file;
       const how = data.outcome.status === "failed" ? `failed: ${firstLine(data.outcome.error.message)}` : data.outcome.status;
       const text = `The workflow run ${data.run}${label === "" ? "" : ` (${label})`} you started ended: ${how}.`;
-      await notice(step, { key: `run:${data.run}`, kind: "workflow", text }, { kind: "niwa", by: "workflow" }, String(stored.id));
+      await notice(ctx, { key: `run:${data.run}`, kind: "workflow", text }, { kind: "niwa", by: "workflow" }, String(stored.id));
     });
 
     // ---- her decisions --------------------------------------------------------------------------------------
@@ -862,48 +841,48 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     // What she says now goes out through the action of the composition, called by this plugin. What cannot reach
     // the owner waits for his next contact, and she is told.
-    api.on(AttentionSending, { id: "say" }, async (data, step) => {
-      if (data.subject.kind === "occasion" && !caseStillOpen(data.subject)) {
-        // A closed case cancels an unsent reminder. Recover an already started delivery through
-        // the original step so its outcome remains visible and the channel's recovery rule applies.
-        const invocation = currentInvocation()?.invocation;
-        const started = invocation !== undefined && journal()?.find({ type: CORE_TYPES.stepIntent, field: "invocation", equals: invocation })
-          .some((row) => (row.data as { key?: string }).key === "say");
-        if (!started) {
-          await step(rinInternalAttention, { kind: "dropped", data: { item: data.item, occasion: data.subject.occasion } }, { key: "closed-case" });
-          return;
-        }
-      }
-      if (say === undefined) {
-        await step(rinInternalAttention, { kind: "held", data: { ...data, until: "contact", why: "undelivered" } }, { key: "hold" });
+    api.on(AttentionSending, { id: "say" }, async (data, ctx) => {
+      const rule = data.rule === undefined ? {} : { rule: data.rule };
+      if (!claimSayAttempt(api.db.client, data.item)) {
+        // Interrupted after delivery was already attempted: never send a second time.
+        const why = "the outcome is not known";
+        await ctx.call(rinInternalAttention, { kind: "unsure", data: { item: data.item, subject: data.subject, text: data.text, why, ...rule } });
+        await ctx.call(agentNotify, { agent: RIN_AGENT, text: `What you meant to tell the owner now may or may not have reached him (${firstLine(why)}); it is not sent again, and does not wait: ask him if it matters: ${firstLine(data.text)}` });
         return;
       }
-      const sent = await step.outcome<{ text: string }, unknown>(say, { text: data.text }, { key: "say" });
-      const rule = data.rule === undefined ? {} : { rule: data.rule };
+      if (data.subject.kind === "occasion" && !caseStillOpen(data.subject)) {
+        await ctx.call(rinInternalAttention, { kind: "dropped", data: { item: data.item, occasion: data.subject.occasion } });
+        return;
+      }
+      if (say === undefined) {
+        await ctx.call(rinInternalAttention, { kind: "held", data: { ...data, until: "contact", why: "undelivered" } });
+        return;
+      }
+      const sent = await ctx.outcome<{ text: string }, unknown>(say, { text: data.text });
       if (sent.status === "completed") {
-        await step(rinInternalAttention, { kind: "said", data: { item: data.item, subject: data.subject, text: data.text, channel: String(say), ...rule } });
+        await ctx.call(rinInternalAttention, { kind: "said", data: { item: data.item, subject: data.subject, text: data.text, channel: String(say), ...rule } });
         return;
       }
       // Only what surely did not go waits for the next contact; what may have gone is not sent again.
       const nothingSent = sent.status === "denied" || (sent.status === "failed" && !sent.effectPossible);
       const why = sent.status === "failed" ? sent.error : sent.status === "denied" || sent.status === "cancelled" ? sent.reason : "the outcome is not known";
       if (!nothingSent) {
-        await step(rinInternalAttention, { kind: "unsure", data: { item: data.item, subject: data.subject, text: data.text, why, ...rule } });
-        await step(agentNotify, { agent: RIN_AGENT, text: `What you meant to tell the owner now may or may not have reached him (${firstLine(why)}); it is not sent again, and does not wait: ask him if it matters: ${firstLine(data.text)}` });
+        await ctx.call(rinInternalAttention, { kind: "unsure", data: { item: data.item, subject: data.subject, text: data.text, why, ...rule } });
+        await ctx.call(agentNotify, { agent: RIN_AGENT, text: `What you meant to tell the owner now may or may not have reached him (${firstLine(why)}); it is not sent again, and does not wait: ask him if it matters: ${firstLine(data.text)}` });
         return;
       }
       const occasion = data.subject.kind === "occasion" ? getOccasion(api.db.client, data.subject.occasion) : undefined;
       if (occasion !== undefined && occasion.status !== "open") {
         // Its occasion ended meanwhile: there is nothing left to tell him.
-        await step(rinInternalAttention, { kind: "dropped", data: { item: data.item, occasion: occasion.occasion } });
+        await ctx.call(rinInternalAttention, { kind: "dropped", data: { item: data.item, occasion: occasion.occasion } });
         return;
       }
-      await step(rinInternalAttention, { kind: "held", data: { item: data.item, subject: data.subject, text: data.text, until: "contact", why: "undelivered", ...rule } });
-      await step(agentNotify, { agent: RIN_AGENT, text: `What you meant to tell the owner now did not reach him (${firstLine(why)}); it waits for his next contact: ${firstLine(data.text)}` });
+      await ctx.call(rinInternalAttention, { kind: "held", data: { item: data.item, subject: data.subject, text: data.text, until: "contact", why: "undelivered", ...rule } });
+      await ctx.call(agentNotify, { agent: RIN_AGENT, text: `What you meant to tell the owner now did not reach him (${firstLine(why)}); it waits for his next contact: ${firstLine(data.text)}` });
     });
 
     // At the end of his quiet hours what waited for it is said, as far as the ceiling allows.
-    api.on(quietEnd, { id: "quiet-end" }, (_firing, step, stored) =>
+    api.on(quietEnd, { id: "quiet-end" }, (_firing, ctx, stored) =>
       serially(async () => {
         const said = getSaidWindowTimestamps(api.db.client, stored.at, ceiling.windowMs);
         const items = listHeldItems(api.db.client, { until: "quiet-end" }).filter(
@@ -914,39 +893,39 @@ export function rinPlugin(options: RinOptions): Plugin {
           const rule = item.rule === undefined ? {} : { rule: item.rule };
           if (route.kind === "say") {
             said.push(stored.at);
-            await step(rinInternalAttention, { kind: "sending", data: { item: item.item, subject: item.subject, text: item.text, ...rule } }, { key: `send-${item.item}` });
+            await ctx.call(rinInternalAttention, { kind: "sending", data: { item: item.item, subject: item.subject, text: item.text, ...rule } });
           } else {
-            await step(rinInternalAttention, { kind: "held", data: { item: item.item, subject: item.subject, text: item.text, until: "contact", why: route.kind === "hold" ? route.why : "ceiling", ...rule } }, { key: `hold-${item.item}` });
+            await ctx.call(rinInternalAttention, { kind: "held", data: { item: item.item, subject: item.subject, text: item.text, until: "contact", why: route.kind === "hold" ? route.why : "ceiling", ...rule } });
           }
         }
       }),
     );
 
-    // Rin's nightly quiet period ends at this firing. The durable step makes one consolidation per firing.
-    api.on(quietEnd, { id: "wake-memory" }, async (_firing, step) => {
-      await step(memoryConsolidate, { memory: RIN_AGENT }, { key: "consolidate" });
+    // Rin's nightly quiet period ends at this firing.
+    api.on(quietEnd, { id: "wake-memory" }, async (_firing, ctx) => {
+      await ctx.call(memoryConsolidate, { memory: RIN_AGENT });
     });
 
     // ---- the owner in touch ---------------------------------------------------------------------------------
 
     /** What waits is brought up at a contact: what was held before it. */
-    const bring = (step: Step, contact: Contact, before: number): Promise<void> =>
+    const bring = (ctx: HandlerContext, contact: Contact, before: number): Promise<void> =>
       serially(async () => {
         const items = listHeldItems(api.db.client, { beforeSeq: before }).filter(
           (item) => item.occasionKey === undefined || cases.hasOpenOccasion(item.occasionKey),
         );
-        if (items.length > 0) await step(rinInternalAttention, { kind: "brought", data: { items: items.map((item) => item.item), contact } });
+        if (items.length > 0) await ctx.call(rinInternalAttention, { kind: "brought", data: { items: items.map((item) => item.item), contact } });
       });
 
     for (const source of [OwnerWroteToRin, OwnerWroteInToRin]) {
-      api.on(source, { requires: [source.type] }, async (message: Message, step, stored) => {
-        await bring(step, { kind: "message", message: message.id }, stored.seq);
+      api.on(source, { requires: [source.type] }, async (message: Message, ctx, stored) => {
+        await bring(ctx, { kind: "message", message: message.id }, stored.seq);
       });
     }
 
     // She is told what was brought up when he wrote to her, from the record that says so: a restart between that
     // record and her being told finds the record. An attach needs no telling: it answers with the briefing.
-    api.on(AttentionBrought, { id: "brought-told" }, async (data, step) => {
+    api.on(AttentionBrought, { id: "brought-told" }, async (data, ctx) => {
       if (data.contact.kind !== "message") return;
       const items = listBroughtItemsDetail(api.db.client, data.items);
       const lines = items.flatMap((item) => {
@@ -955,16 +934,16 @@ export function rinPlugin(options: RinOptions): Plugin {
         return [`- ${item.text}${suffix}`];
       });
       if (lines.length === 0) return;
-      await step(agentNotify, { agent: RIN_AGENT, text: ["The owner is in touch now. What you held for him, to bring up as it fits:", ...lines].join("\n") });
+      await ctx.call(agentNotify, { agent: RIN_AGENT, text: ["The owner is in touch now. What you held for him, to bring up as it fits:", ...lines].join("\n") });
     });
 
     // An attach updates owner presence and, when attached to Rin, brings up what waited.
-    api.on(AgentAttached, { id: "attached" }, async (data, step, stored) => {
+    api.on(AgentAttached, { id: "attached" }, async (data, ctx, stored) => {
       api.db.transaction((tx) => {
         upsertPresenceAttached(tx.client, data, stored.seq);
       });
       if (data.agent === RIN_AGENT) {
-        await bring(step, { kind: "attach", session: data.session }, stored.seq);
+        await bring(ctx, { kind: "attach", session: data.session }, stored.seq);
       }
     });
 
@@ -1167,8 +1146,8 @@ export function rinPlugin(options: RinOptions): Plugin {
     );
 
     /** Write a correction the owner acted out, from the record of what he did. */
-    const actedOut = (step: Step, stored: StoredRecord, about: Topic, what: string, note?: NoteChange) =>
-      step(rinInternalCorrect, { correction: idOf("cor", String(stored.id)), about, what, by: { kind: "niwa", by: "rin" }, source: String(stored.id), ...(note === undefined ? {} : { note }) });
+    const actedOut = (ctx: HandlerContext, stored: StoredRecord, about: Topic, what: string, note?: NoteChange) =>
+      ctx.call(rinInternalCorrect, { correction: idOf("cor", String(stored.id)), about, what, by: { kind: "niwa", by: "rin" }, source: String(stored.id), ...(note === undefined ? {} : { note }) });
 
     /** Did Rin write this note of her memory? */
     const herNote = (memory: string, note: string) =>
@@ -1239,40 +1218,40 @@ export function rinPlugin(options: RinOptions): Plugin {
     };
     // What the owner answered reaches her as a fact that names the request: she asked, and learns the answer
     // without polling. An answer that was not his (a resolver's) is told as such.
-    api.on(RequestAnswered, { id: "question-answered" }, async (data, step) => {
+    api.on(RequestAnswered, { id: "question-answered" }, async (data, ctx) => {
       const title = herQuestion(data.id);
       if (title === undefined) return;
       const answer = "ids" in data.answer ? `chose ${data.answer.ids.join(", ")}` : "text" in data.answer ? `said: ${data.answer.text}` : "form" in data.answer ? `filled in: ${JSON.stringify(data.answer.form)}` : "withdrew the question";
       const who = data.by?.kind === "owner" ? "The owner" : `Not the owner but a resolver${data.how === undefined ? "" : ` (${data.how})`}`;
-      await step(agentNotify, { agent: RIN_AGENT, text: `Request ${data.id}, your question "${firstLine(title)}": ${who} ${answer}.` });
+      await ctx.call(agentNotify, { agent: RIN_AGENT, text: `Request ${data.id}, your question "${firstLine(title)}": ${who} ${answer}.` });
     });
-    api.on(RequestCancelledRecord, { id: "question-turned-down", filter: { "by.kind": "owner" } }, async (data, step, stored) => {
+    api.on(RequestCancelledRecord, { id: "question-turned-down", filter: { "by.kind": "owner" } }, async (data, ctx, stored) => {
       const title = herQuestion(data.id);
       if (title === undefined) return;
-      await actedOut(step, stored, "questions", `The owner turned down your question "${firstLine(title)}"${data.reason === undefined ? "" : `: ${data.reason}`}`);
+      await actedOut(ctx, stored, "questions", `The owner turned down your question "${firstLine(title)}"${data.reason === undefined ? "" : `: ${data.reason}`}`);
     });
-    api.on(RequestExpiredRecord, { id: "question-unanswered" }, async (data, step, stored) => {
+    api.on(RequestExpiredRecord, { id: "question-unanswered" }, async (data, ctx, stored) => {
       const title = herQuestion(data.id);
       if (title === undefined) return;
-      await actedOut(step, stored, "questions", `The owner left your question "${firstLine(title)}" unanswered until it expired`);
+      await actedOut(ctx, stored, "questions", `The owner left your question "${firstLine(title)}" unanswered until it expired`);
     });
 
     // ---- the charter ----------------------------------------------------------------------------------------
 
     // Corrections about one thing that repeat make a rule due; the record, not this handler, tells her.
-    api.on(Corrected, { id: "consolidate", concurrency: { by: (data) => data.about } }, async (data, step) => {
+    api.on(Corrected, { id: "consolidate", concurrency: { by: (data) => data.about } }, async (data, ctx) => {
       const due = findDueCorrections(api.db.client, data.about, ruleAfter);
       if (due === undefined) return;
-      const outcome = await step(rinInternalCharter, { kind: "due", data: { about: data.about, corrections: due, ...(charterMode === "auto" ? { mode: charterMode } : {}) } });
+      const outcome = await ctx.call(rinInternalCharter, { kind: "due", data: { about: data.about, corrections: due, ...(charterMode === "auto" ? { mode: charterMode } : {}) } });
       if (outcome.refused !== undefined && outcome.refused.code !== "corrections-changed") {
         throw new Error(outcome.refused.reason);
       }
     });
 
     // She is asked for a rule from the record of what is due, so that a restart between the two does not lose the ask.
-    api.on(CharterDue, { id: "rule-due" }, async (data, step) => {
+    api.on(CharterDue, { id: "rule-due" }, async (data, ctx) => {
       const lines = listCorrectionsByIds(api.db.client, data.corrections).map((one) => `- ${one.correction}: ${one.what}${one.note === undefined ? "" : " (what he changed is in rin.charter)"}`);
-      await step(agentNotify, {
+      await ctx.call(agentNotify, {
         agent: RIN_AGENT,
         text: [
           `The owner's corrections about ${data.about} repeat:`,
@@ -1362,25 +1341,60 @@ export function rinPlugin(options: RinOptions): Plugin {
       },
     }));
 
-    // A rule she proposed is put to the owner, and only his yes makes it part of the charter. She is told either way.
-    api.on(CharterProposed, { id: "confirm-rule", filter: { "by.kind": "agent" }, concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
-      const verdict = await askOwner(step, ruleQuestion(data.text, data.about), "ask");
+    const terminalRequestEvent = (requestId: string): { readonly type: string; readonly data: unknown } | undefined => {
+      const reader = journal();
+      if (reader === undefined) return undefined;
+      for (const type of [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord]) {
+        const hit = reader.find({ type: type.name, field: "id", equals: requestId })[0];
+        if (hit !== undefined) return { type: hit.type, data: hit.data };
+      }
+      return undefined;
+    };
+
+    const settleCharterRule = async (
+      ctx: HandlerContext,
+      ruleRow: { readonly rule: string; readonly about: string; readonly text: string },
+      verdict: Verdict,
+    ) => {
       const outcome =
         verdict === "confirmed"
-          ? await step(rinInternalCharter, { kind: "ruled", data: { rule: data.rule, about: data.about, by: owner } }, { key: "ruled" })
-          : await step(rinInternalCharter, { kind: "declined", data: { rule: data.rule, about: data.about, why: verdict } }, { key: "declined" });
+          ? await ctx.call(rinInternalCharter, { kind: "ruled", data: { rule: ruleRow.rule as RuleId, about: ruleRow.about as Topic, by: owner } })
+          : await ctx.call(rinInternalCharter, { kind: "declined", data: { rule: ruleRow.rule as RuleId, about: ruleRow.about as Topic, why: verdict } });
       if (outcome.refused !== undefined) {
         if (outcome.refused.code === "rule-closed") return;
         throw new Error(outcome.refused.reason);
       }
       const told: Record<Verdict, string> = {
-        confirmed: `The owner confirmed a rule of your charter, ${data.rule}: ${data.text}`,
-        declined: `The owner declined the rule you proposed: ${data.text}`,
-        cancelled: `The rule you proposed was not confirmed (the question was cancelled): ${data.text}`,
-        expired: `The rule you proposed was not confirmed (the question was left to expire): ${data.text}`,
+        confirmed: `The owner confirmed a rule of your charter, ${ruleRow.rule}: ${ruleRow.text}`,
+        declined: `The owner declined the rule you proposed: ${ruleRow.text}`,
+        cancelled: `The rule you proposed was not confirmed (the question was cancelled): ${ruleRow.text}`,
+        expired: `The rule you proposed was not confirmed (the question was left to expire): ${ruleRow.text}`,
       };
-      await step(agentNotify, { agent: RIN_AGENT, text: told[verdict] }, { key: "told" });
+      await ctx.call(agentNotify, { agent: RIN_AGENT, text: told[verdict] });
+    };
+
+    // A rule she proposed is put to the owner non-blockingly, and resolved reactively when the request ends.
+    api.on(CharterProposed, { id: "confirm-rule", filter: { "by.kind": "agent" }, concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
+      const asked = await ctx.call(requestAsk, { to: owner, answerPolicy: "owner-only", ...ruleQuestion(data.text, data.about) });
+      api.db.transaction((tx) => {
+        setCharterRuleRequest(tx.client, data.rule, asked.id);
+      });
+      const already = terminalRequestEvent(asked.id);
+      if (already !== undefined) {
+        await settleCharterRule(ctx, data, verdictOf(already));
+      }
     });
+
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "confirm-rule-resolved", concurrency: Number.POSITIVE_INFINITY },
+      async (event, ctx) => {
+        if (!api.db.open) return;
+        const ruleRow = findCharterRuleByRequest(api.db.client, event.data.id);
+        if (ruleRow === undefined) return;
+        await settleCharterRule(ctx, ruleRow, verdictOf(event));
+      },
+    );
 
     // ---- changing herself -----------------------------------------------------------------------------------
 
@@ -1413,46 +1427,75 @@ export function rinPlugin(options: RinOptions): Plugin {
       }),
     );
 
-    api.on(SelfEditProposed, { id: "confirm-self-edit", concurrency: { by: (data) => data.plugin } }, async (data, step, proposal) => {
-      const { edit, plugin: name, module, hash } = data;
-      const log = journal();
-      if (log === undefined) throw new Error("Self-edit recovery needs the host journal");
-      const ownRecord = (row: StoredRecord) => row.cause === proposal.id && row.actor.kind === "handler" && row.actor.handler === "rin/confirm-self-edit";
-      const previous = log.find({ type: SelfEditSettled.name, field: "edit", equals: edit }).find(ownRecord);
-      if (previous !== undefined) {
-        const saved = SelfEditSettled.schema.parse(previous.data);
-        return tellEdit(step, { name, hash, ...saved });
-      }
-      const claim = log.find({ type: SelfEditClaimed.name, field: "edit", equals: edit }).find(ownRecord);
-      let installed = claim?.actor.kind === "handler" ? recordedInstall(log, claim.actor, { plugin: name, module, hash }) : undefined;
-      const settle = async (outcome: Exclude<Verdict, "confirmed"> | "installed" | "failed" | "unknown", detail?: string) => {
-        await step(rinInternalSelf, { kind: "settled", data: { edit, plugin: name, outcome, ...(detail === undefined ? {} : { detail }) } }, { key: "settled" });
-        await tellEdit(step, { name, hash, outcome, detail });
-      };
-      if (installed === undefined) {
-        if (selfEdit === "off") return settle("cancelled", "Self-editing is disabled on this host");
-        if (data.mode === "ask" || selfEdit === "ask") {
-          const title = `Rin asks to install ${name} from ${module} (sha256 ${hash}): ${data.why}`;
-          const verdict = await askOwner(step, confirmQuestion("rin.self-edit.confirm", title), "ask");
-          if (verdict !== "confirmed") return settle(verdict);
-        }
-        await step(rinInternalSelf, { kind: "claimed", data: { edit, plugin: name, hash } }, { key: "claim" });
-        installed = await step.outcome(pluginInstall, { plugin: name, module, hash }, { key: "install" });
-      }
+    const settleSelfEdit = async (
+      ctx: HandlerContext,
+      item: { readonly edit: string; readonly plugin: string; readonly hash: string },
+      outcome: Exclude<Verdict, "confirmed"> | "installed" | "failed" | "unknown",
+      detail?: string,
+    ) => {
+      await ctx.call(rinInternalSelf, { kind: "settled", data: { edit: item.edit, plugin: item.plugin, outcome, ...(detail === undefined ? {} : { detail }) } });
+      await tellEdit(ctx, { name: item.plugin, hash: item.hash, outcome, detail });
+    };
+
+    const runSelfEditInstall = async (
+      ctx: HandlerContext,
+      item: { readonly edit: string; readonly plugin: string; readonly module: string; readonly hash: string },
+    ) => {
+      if (selfEdit === "off") return settleSelfEdit(ctx, item, "cancelled", "Self-editing is disabled on this host");
+      await ctx.call(rinInternalSelf, { kind: "claimed", data: { edit: item.edit, plugin: item.plugin, hash: item.hash } });
+      const installed = await ctx.outcome(pluginInstall, { plugin: item.plugin, module: item.module, hash: item.hash });
       switch (installed.status) {
-        case "completed": return settle("installed");
-        case "failed": return settle(installed.effectPossible ? "unknown" : "failed", installed.error);
+        case "completed": return settleSelfEdit(ctx, item, "installed");
+        case "failed": return settleSelfEdit(ctx, item, installed.effectPossible ? "unknown" : "failed", installed.error);
         case "denied":
-        case "cancelled": return settle("failed", installed.reason);
-        case "unknown": return settle("unknown", "The outcome is not known");
+        case "cancelled": return settleSelfEdit(ctx, item, "failed", installed.reason);
+        case "unknown": return settleSelfEdit(ctx, item, "unknown", "The outcome is not known");
       }
+    };
+
+    api.on(SelfEditProposed, { id: "confirm-self-edit", concurrency: { by: (data) => data.plugin } }, async (data, ctx) => {
+      const existing = getSelfEdit(api.db.client, data.edit);
+      if (existing !== undefined && existing.status !== "pending" && existing.status !== "installing") return;
+      if (existing?.status === "installing") {
+        // Interrupted while plugin.install was in flight: settle honestly as unknown instead of reinstalling blindly.
+        return settleSelfEdit(ctx, data, "unknown", "The outcome is not known");
+      }
+      if (selfEdit === "off") return settleSelfEdit(ctx, data, "cancelled", "Self-editing is disabled on this host");
+      if (data.mode === "ask" || selfEdit === "ask") {
+        const title = `Rin asks to install ${data.plugin} from ${data.module} (sha256 ${data.hash}): ${data.why}`;
+        const asked = await ctx.call(requestAsk, { to: owner, answerPolicy: "owner-only", ...confirmQuestion("rin.self-edit.confirm", title) });
+        api.db.transaction((tx) => {
+          setSelfEditRequest(tx.client, data.edit, asked.id);
+        });
+        const already = terminalRequestEvent(asked.id);
+        if (already !== undefined && getSelfEdit(api.db.client, data.edit)?.status === "pending") {
+          const verdict = verdictOf(already);
+          if (verdict !== "confirmed") return settleSelfEdit(ctx, data, verdict);
+          await runSelfEditInstall(ctx, data);
+        }
+        return;
+      }
+      await runSelfEditInstall(ctx, data);
     });
 
-    async function tellEdit(step: Step, edit: { name: string; hash: string; outcome: string; detail?: string | undefined }) {
-      await step(agentNotify, {
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "confirm-self-edit-resolved", concurrency: Number.POSITIVE_INFINITY },
+      async (event, ctx) => {
+        if (!api.db.open) return;
+        const editRow = findSelfEditByRequest(api.db.client, event.data.id);
+        if (editRow === undefined || editRow.status !== "pending") return;
+        const verdict = verdictOf(event);
+        if (verdict !== "confirmed") return settleSelfEdit(ctx, editRow, verdict);
+        await runSelfEditInstall(ctx, editRow);
+      },
+    );
+
+    async function tellEdit(ctx: HandlerContext, edit: { name: string; hash: string; outcome: string; detail?: string | undefined }) {
+      await ctx.call(agentNotify, {
         agent: RIN_AGENT,
         text: `Installation of ${edit.name} (${edit.hash}): ${edit.outcome}${edit.detail === undefined ? "." : `. ${firstLine(edit.detail)}`}`,
-      }, { key: "told" });
+      });
     }
 
     api.action(action(rinSelfHistory, {
