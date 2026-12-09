@@ -3,10 +3,11 @@
 import { expect, test } from "bun:test";
 
 import { attentionGroups, charterRows, conversationRows, ledAgents, tileText, whyText } from "../src/cockpit/view.ts";
-import type { AttentionView, RuleView } from "../src/cockpit/actions.ts";
+import type { AttentionItem as AttentionView, RuleItem as RuleView } from "../src/actions.ts";
 
 const item = (n: number, status: AttentionView["status"], extra: Partial<AttentionView> = {}): AttentionView => ({
   item: `att-00000000${n.toString().padStart(2, "0")}`,
+  subject: { kind: "occasion", occasion: "occ-0000000001" },
   text: `item ${n}`,
   status,
   at: n * 1000,

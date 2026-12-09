@@ -2,12 +2,38 @@
 
 import { useState } from "react";
 
-import { EntityLink, PageLink, useAction, useCall, useViewer, recordList, useProjection } from "@niwa-labs/cockpit-sdk";
+import type { agentList, agentTell } from "@niwa-labs/agent/records";
+import type { commitmentList } from "@niwa-labs/commitments/records";
+import type { memoryTop } from "@niwa-labs/memory/records";
+import { requestOpen } from "@niwa-labs/requests/records";
+import { EntityLink, PageLink, useAction, useCall, useViewer, recordList, useProjection, type ActionRefLike } from "@niwa-labs/cockpit-sdk";
 import { Button, CopyValue, FileRef, Markdown } from "@niwa-labs/ui-kit";
+import { z } from "zod";
 
-import { agentsAction, attentionAction, caseCloseAction, caseListAction, charterAction, commitmentsAction, conversationAction, dismissAction, memoryAction, openQuestionsAction, retireAction, selfHistoryAction, tellAction, uninstallAction } from "./actions.ts";
-import type { AttentionView, CaseView } from "./actions.ts";
+import {
+  rinAttention,
+  rinCaseClose,
+  rinCaseList,
+  rinCharter,
+  rinCharterRetire,
+  rinConversation,
+  rinDismiss,
+  rinSelfHistory,
+  type AttentionItem as AttentionView,
+  type CaseView,
+} from "../actions.ts";
 import { attentionGroups, charterRows, conversationRows, ledAgents, tileText, whyText } from "./view.ts";
+
+// Cross-package `./records` entries that pull `sessions` (`node:os`) stay type-only in the browser bundle.
+function reference<T extends ActionRefLike<unknown, unknown>>(name: string): T {
+  return { name, input: { "~standard": {} }, output: { "~standard": {} } } as unknown as T;
+}
+const agentsAction = reference<typeof agentList>("agent.list");
+const tellAction = reference<typeof agentTell>("agent.tell");
+const commitmentsAction = reference<typeof commitmentList>("commitment.list");
+const memoryAction = reference<typeof memoryTop>("memory.top");
+const Uninstall = z.object({ plugin: z.string(), hash: z.string() });
+const uninstallAction = { name: "plugin.uninstall", input: Uninstall, output: Uninstall } as const;
 
 const RIN = "rin";
 const REPLY_ROUTE = { channel: "cockpit", conversation: RIN } as const;
@@ -50,7 +76,7 @@ function Talk() {
 }
 
 function Conversation() {
-  const conversation = useCall(conversationAction, { conversation: REPLY_ROUTE.conversation }, { refreshOn: { types: ["message.sent", "agent.turn.delivered", "agent.turn.failed", "agent.turn.replied"] } });
+  const conversation = useCall(rinConversation, { conversation: REPLY_ROUTE.conversation }, { refreshOn: { types: ["message.sent", "agent.turn.delivered", "agent.turn.failed", "agent.turn.replied"] } });
   if (conversation.isPending) return <Quiet>Загружаем…</Quiet>;
   if (conversation.isError) return <p role="alert" className="text-sm text-destructive">{conversation.error.message}</p>;
   const rows = conversationRows(conversation.data.messages);
@@ -79,7 +105,7 @@ const OCCASION_LABEL: Readonly<Record<string, string>> = {
 };
 
 function Item({ item, owner }: { item: AttentionView; owner: boolean }) {
-  const dismiss = useAction(dismissAction);
+  const dismiss = useAction(rinDismiss);
   const open = item.status === "held" || item.status === "sending" || item.status === "unsure" || item.status === "said" || item.status === "brought";
   const kind = item.kind === undefined ? undefined : OCCASION_LABEL[item.kind];
   return (
@@ -103,7 +129,7 @@ function Item({ item, owner }: { item: AttentionView; owner: boolean }) {
 
 function Attention() {
   const viewer = useViewer();
-  const attention = useCall(attentionAction, {}, { refreshOn: { types: ["rin.*"] } });
+  const attention = useCall(rinAttention, {}, { refreshOn: { types: ["rin.*"] } });
   if (attention.isPending) return <Quiet>Загружаем…</Quiet>;
   if (attention.isError) return <p role="alert" className="text-sm text-destructive">{attention.error.message}</p>;
   const groups = attentionGroups(attention.data.items);
@@ -121,7 +147,7 @@ function Attention() {
 }
 
 function CaseRow({ item, canClose }: { item: CaseView; canClose: boolean }) {
-  const close = useAction(caseCloseAction);
+  const close = useAction(rinCaseClose);
   return (
     <li className="flex min-w-0 flex-wrap items-start gap-2 py-2">
       <div className="min-w-0 flex-1 space-y-1">
@@ -144,11 +170,11 @@ function CaseRow({ item, canClose }: { item: CaseView; canClose: boolean }) {
 
 function OpenCases() {
   const viewer = useViewer();
-  const open = useCall(caseListAction, {}, { refreshOn: { types: ["rin.case.*", "request.answered", "agent.turn.replied"] } });
+  const open = useCall(rinCaseList, {}, { refreshOn: { types: ["rin.case.*", "request.answered", "agent.turn.replied"] } });
   if (open.isPending) return <Quiet>Загружаем дела…</Quiet>;
   if (open.isError) return <p role="alert" className="text-sm text-destructive">{open.error.message}</p>;
   if (open.data.cases.length === 0) return <Quiet>Открытых дел пока нет.</Quiet>;
-  const canClose = viewer.can(caseCloseAction.name);
+  const canClose = viewer.can(rinCaseClose.name);
   return (
     <ul className="divide-y rounded-lg border bg-card px-3">
       {open.data.cases.map((item) => <CaseRow key={item.case} item={item} canClose={canClose} />)}
@@ -158,8 +184,8 @@ function OpenCases() {
 
 function Charter() {
   const viewer = useViewer();
-  const charter = useCall(charterAction, {}, { refreshOn: { types: ["rin.charter.*", "rin.corrected"] } });
-  const retire = useAction(retireAction);
+  const charter = useCall(rinCharter, {}, { refreshOn: { types: ["rin.charter.*", "rin.corrected"] } });
+  const retire = useAction(rinCharterRetire);
   if (charter.isPending) return <Quiet>Загружаем…</Quiet>;
   if (charter.isError) return <p role="alert" className="text-sm text-destructive">{charter.error.message}</p>;
   const rows = charterRows(charter.data.rules);
@@ -223,10 +249,12 @@ function Promises() {
 
 function Questions() {
   const viewer = useViewer();
-  const available = viewer.owner && viewer.can(openQuestionsAction);
-  const open = useCall(openQuestionsAction, { to: { kind: "owner" } }, { enabled: available, refreshOn: { types: ["request.*"] } });
+  const available = viewer.owner && viewer.can(requestOpen);
+  const open = useCall(requestOpen, { to: { kind: "owner" } }, { enabled: available, refreshOn: { types: ["request.*"] } });
   if (!available) return null;
-  const questions = (open.data?.requests ?? []).flatMap((row) => {
+  type OpenRow = { id: string; question: string; from?: { kind: string; id?: string }; input: { title: string } } | { kind: "paused" };
+  const requests = (open.data?.requests ?? []) as unknown as OpenRow[];
+  const questions = requests.flatMap((row) => {
     if (!("id" in row)) return [];
     const title = row.question === "rin.charter.confirm" ? "Подтверждение правила устава" :
       row.question === "rin.self-edit.confirm" ? "Подтверждение установки модуля" :
@@ -288,7 +316,7 @@ const MODULE_STATUS: Readonly<Record<string, string>> = {
 };
 
 function SelfEdits() {
-  const history = useCall(selfHistoryAction, {}, { refreshOn: { types: ["rin.self-edit.*", "niwa.plugin.*"] } });
+  const history = useCall(rinSelfHistory, {}, { refreshOn: { types: ["rin.self-edit.*", "niwa.plugin.*"] } });
   const uninstall = useAction(uninstallAction);
   const [selected, setSelected] = useState<{ plugin: string; hash: string }>();
   if (history.isPending) return <Quiet>Загружаем…</Quiet>;
@@ -347,7 +375,7 @@ export function RinPage() {
       <Section title="Поручения и обязательства">
         <Promises />
       </Section>
-      {owner && viewer.can(caseListAction.name) ? (
+      {owner && viewer.can(rinCaseList.name) ? (
         <Section title="Открытые дела">
           <OpenCases />
         </Section>
@@ -392,7 +420,7 @@ const recentActivity = recordList({ types: [...ACTIVITY_LABEL.keys()] }, 8);
 /** Recent decisions and the items that need the owner. */
 export function AttentionTile() {
   const recent = useProjection(recentActivity);
-  const attention = useCall(attentionAction, {}, { refreshOn: { types: ["rin.attention.*"] } });
+  const attention = useCall(rinAttention, {}, { refreshOn: { types: ["rin.attention.*"] } });
   return (
     <section data-slot="rin-tile" className="desk-section"><h2>Последние действия Рин</h2>
       <PageLink to="/rin">Открыть Рин →</PageLink>

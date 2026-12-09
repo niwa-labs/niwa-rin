@@ -1,6 +1,10 @@
 /** What Rin's page shows, as plain data: the page renders it, and the tests read it without React. */
 
-import type { AgentView, AttentionView, ConversationMessage, RuleView } from "./actions.ts";
+import type {
+  AttentionItem as AttentionView,
+  ConversationMessage,
+  RuleItem as RuleView,
+} from "../actions.ts";
 
 /** The items of her attention, as the page groups them. */
 export interface AttentionGroups {
@@ -78,7 +82,7 @@ export function charterRows(rules: readonly RuleView[]): CharterRow[] {
 }
 
 /** The agents she leads: every agent of the host but herself. */
-export function ledAgents<T extends Pick<AgentView, "name">>(agents: readonly T[], self = "rin"): T[] {
+export function ledAgents<T extends { readonly name: string }>(agents: readonly T[], self = "rin"): T[] {
   return agents.filter((agent) => agent.name !== self);
 }
 
