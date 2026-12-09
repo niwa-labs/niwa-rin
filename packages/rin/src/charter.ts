@@ -14,7 +14,7 @@ import type { CommunicationPreference, CorrectionId, CorrectionItem, NoteChange,
 export const DEFAULT_RULE_AFTER = 2;
 
 /** The guidance learned under each communication choice. */
-const COMMUNICATION_TEXT: Readonly<Record<CommunicationPreference, string>> = {
+export const COMMUNICATION_TEXT: Readonly<Record<CommunicationPreference, string>> = {
   concise: "Keep communication about this topic brief.",
   "more-context": "Include the relevant context when communicating about this topic.",
   "bullet-list": "Use bullets to present multiple points about this topic.",

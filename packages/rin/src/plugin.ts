@@ -22,16 +22,16 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CORE_TYPES, OptionIdSchema, RecordRefused, action, actionName, agent as agentAddress, currentInvocation, owner, recordId, seq } from "@niwa-labs/core";
+import { CORE_TYPES, OptionIdSchema, RecordRefused, action, actionName, agent as agentAddress, currentInvocation, owner, recordId } from "@niwa-labs/core";
 import type { Address, Caller, JournalReader, Outcome, RecordType, Step, StoredRecord } from "@niwa-labs/core";
 import { AGENT, COCKPIT_MODULE, plugin, trigger } from "@niwa-labs/plugin";
-import type { CallerBinding, Plugin, PluginApi } from "@niwa-labs/plugin";
+import type { CallerBinding, DrizzleDb, Plugin, PluginApi } from "@niwa-labs/plugin";
 import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentTurnDelivered, AgentTurnFailed, AgentTurnQueued, AgentTurnReplied, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
 import type { TurnAuthor } from "@niwa-labs/agent/records";
 import { CommitmentCancelled, CommitmentMade } from "@niwa-labs/commitments/records";
 import { DecisionMade, DecisionRevoked } from "@niwa-labs/delegate/records";
 import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/memory/records";
-import { Message as MessageEnvelope, MessageReceived, MessageSent, contentText } from "@niwa-labs/messages/records";
+import { Message as MessageEnvelope, MessageReceived, MessageSent } from "@niwa-labs/messages/records";
 import type { Message } from "@niwa-labs/messages/records";
 import { RequestAnswered, RequestCancelled, RequestCancelledRecord, RequestCreated, RequestExpired, RequestExpiredRecord, answeredBy, question, requestAsk } from "@niwa-labs/requests/records";
 import { timer } from "@niwa-labs/timer";
@@ -40,29 +40,52 @@ import { RunFinished, RunRequested } from "@niwa-labs/workflow/records";
 import {
   DEFAULT_CEILING,
   DEFAULT_QUIET,
-  briefingText,
-  ceilingLeft,
-  foldAttention,
-  heldItems,
   inQuietHours,
-  insistRefusal,
-  itemView,
-  noticeOf,
-  openOccasions,
-  pendingAbout,
-  repeatRefusal,
   quietEnds,
   routeOf,
   sayNow,
-  ATTACHED,
 } from "./attention.ts";
-import type { AttentionState, Ceiling, Item, QuietHours, Row } from "./attention.ts";
+import type { Ceiling, QuietHours } from "./attention.ts";
 import { caseKey, installCases, isCaseKey } from "./cases.ts";
-import { DEFAULT_RULE_AFTER, charterText, correctionView, dueFor, foldCharter, learnedRules, ruleView, ruledRules } from "./charter.ts";
-import type { CharterState, Correction } from "./charter.ts";
+import { DEFAULT_RULE_AFTER, charterText, correctionView, ruleView } from "./charter.ts";
+import type { Correction } from "./charter.ts";
 import { RIN_AGENT, rinDefinition } from "./character.ts";
 import type { Core } from "./character.ts";
-import { PRESENCE_TYPES, workingNow } from "./presence.ts";
+import {
+  RIN_MIGRATIONS,
+  countSaidInWindow,
+  findDueCorrections,
+  findLearnedRule,
+  findNotice,
+  findOpenOccasionByKey,
+  findPendingAbout,
+  getAttentionItem,
+  getCorrection,
+  getOccasion,
+  getRule,
+  getSaidWindowTimestamps,
+  getSelfEdit,
+  hasPresentedAbout,
+  hasQueuedTurnForRin,
+  heldItemCount,
+  listAttentionItems,
+  listBriefingText,
+  listBroughtItemsDetail,
+  listConversationMessages,
+  listCorrections,
+  listCorrectionsByIds,
+  listHeldItems,
+  listHeldItemsForContext,
+  listInboxTurns,
+  listOpenOccasions,
+  listRules,
+  listSelfHistory,
+  listWorkingNow,
+  openOccasionCount,
+  projectRecords,
+  ruledRuleCount,
+  syncRinDb,
+} from "./db.ts";
 import {
   AttentionBrought,
   AttentionDecided,
@@ -109,7 +132,7 @@ import {
   rinSelfHistory,
   rinSelfInstall,
 } from "./records.ts";
-import type { Contact, Delivery, NoteChange, OccasionId, Subject, Topic } from "./records.ts";
+import type { Contact, NoteChange, OccasionId, Subject, Topic } from "./records.ts";
 
 /** What the Rin plugin is made with. */
 export interface RinOptions {
@@ -160,10 +183,6 @@ function firstLine(text: string, max = 160): string {
   const line = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
   return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`;
 }
-
-/** The record types her attention is folded from. */
-const ATTENTION_TYPES = [OccasionOpened, OccasionRepeated, OccasionEnded, AttentionDecided, AttentionHeld, AttentionSending, AttentionSaid, AttentionUnsure, AttentionBrought, AttentionDropped, AttentionDismissed].map((type) => type.name as string);
-const CHARTER_TYPES = [Corrected, CharterDue, CharterProposed, CharterRuled, CharterLearned, CharterDeclined, CharterRetired].map((type) => type.name as string);
 
 /** The choices of a question to the owner that only his yes settles. */
 const CONFIRM = OptionIdSchema.parse("confirm");
@@ -231,6 +250,7 @@ export function rinPlugin(options: RinOptions): Plugin {
   const quietEnd = timer.daily(quiet.to, { id: "rin-quiet-end", description: "The end of the owner's quiet hours" });
 
   return plugin("rin", (api: PluginApi) => {
+    api.db.migrate(RIN_MIGRATIONS);
     api.declare(...RIN_TYPES);
     api.needs({
       actions: [
@@ -248,17 +268,26 @@ export function rinPlugin(options: RinOptions): Plugin {
     // Her page in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "rin", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
 
+    let synced = false;
+    const ensureSynced = (client: DrizzleDb): void => {
+      if (synced) return;
+      syncRinDb(client);
+      synced = true;
+    };
+
+    api.onCommit((records) => {
+      if (!api.db.open || records.length === 0) return;
+      api.db.transaction((tx) => {
+        ensureSynced(tx.client);
+        projectRecords(tx.client, records);
+      });
+    });
+
     const journal = (): JournalReader | undefined => api.journal?.();
-    const rowsOf = (types: readonly string[]): Row[] =>
-      (journal()?.since(seq(0), types as never) ?? []).map((stored) => ({ type: stored.type, data: stored.data, at: stored.at, seq: stored.seq }));
-    const attention = (): AttentionState => foldAttention(rowsOf([...ATTENTION_TYPES, ATTACHED]), RIN_AGENT);
-    const charter = (): CharterState => foldCharter(rowsOf(CHARTER_TYPES));
-    const ruledIds = () => new Set<string>(ruledRules(charter()).map((rule) => rule.rule));
 
     const charterGuidance = (): string => {
-      const state = charter();
-      const confirmed = charterText(ruledRules(state));
-      const learned = charterText(learnedRules(state));
+      const confirmed = charterText(listRules(api.db.client, ["ruled"]).map(ruleView));
+      const learned = charterText(listRules(api.db.client, ["learned"]).map(ruleView));
       return [
         confirmed === "" ? undefined : `Your charter, the rules the owner confirmed:\n${confirmed}`,
         learned === "" ? undefined : `Communication preferences you learned from the owner's feedback:\n${learned}\nApply these only to how you communicate. Follow owner-confirmed rules in a conflict. Insisting requires an owner-confirmed rule.`,
@@ -280,6 +309,9 @@ export function rinPlugin(options: RinOptions): Plugin {
     // The clock of the host, once it serves.
     let clock: (() => number) | undefined;
     api.service((ctx) => {
+      api.db.transaction((tx) => {
+        ensureSynced(tx.client);
+      });
       clock = () => ctx.now();
       return () => {
         clock = undefined;
@@ -307,7 +339,7 @@ export function rinPlugin(options: RinOptions): Plugin {
     /** What she weighs before she speaks, as text that goes with every occasion she is told. */
     const contextText = (at: number): string => {
       const lines: string[] = [];
-      const working = workingNow(rowsOf(PRESENCE_TYPES));
+      const working = listWorkingNow(api.db.client);
       lines.push(
         working.length === 0
           ? "The owner is not working in an attached session now."
@@ -315,7 +347,7 @@ export function rinPlugin(options: RinOptions): Plugin {
       );
       const ends = quietEnds(at, quiet);
       if (ends !== undefined) lines.push(`These are his quiet hours, until ${quiet.to}: what you say now waits until then.`);
-      const left = ceilingLeft(attention().said, at, ceiling);
+      const left = Math.max(0, ceiling.count - countSaidInWindow(api.db.client, at, ceiling.windowMs));
       if (left === 0) lines.push("The safety ceiling is reached: what you say now waits for his next contact.");
       lines.push(charterGuidance());
       return lines.join("\n");
@@ -332,42 +364,51 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     // ---- occasions -----------------------------------------------------------------------------------------
 
-    /** Write a notice against the open occurrence of its key. On replay it keeps its first outcome. */
+    /** Resolve a notice against Rin's indexed DB state and emit atomically or via a handler step. */
+    const noticeEmit = <T>(
+      client: DrizzleDb,
+      input: { key: string; kind: string; text: string; ends?: boolean },
+      from: TurnAuthor,
+      seed: string,
+      emit: <R>(type: RecordType<R>, data: R, key: string) => T,
+    ): { result: { occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" }; emitted?: T } => {
+      const existing = findNotice(client, seed);
+      if (existing !== undefined) {
+        return { result: { status: existing.status, ...(existing.occasion === undefined ? {} : { occasion: existing.occasion }) } };
+      }
+      const openOccasion = findOpenOccasionByKey(client, input.key);
+      const data = { key: input.key, notice: seed, text: input.text, from };
+      if (input.ends === true) {
+        if (openOccasion === undefined) {
+          return { result: { status: "none" }, emitted: emit(OccasionIgnored, { key: input.key, notice: seed }, "ignore") };
+        }
+        return {
+          result: { occasion: openOccasion.occasion, status: "ended" },
+          emitted: emit(OccasionEnded, { ...data, occasion: openOccasion.occasion }, `end-${openOccasion.occasion}`),
+        };
+      }
+      if (openOccasion !== undefined) {
+        return {
+          result: { occasion: openOccasion.occasion, status: "repeated" },
+          emitted: emit(OccasionRepeated, { ...data, occasion: openOccasion.occasion }, `repeat-${openOccasion.occasion}`),
+        };
+      }
+      const occasion = idOf("occ", seed);
+      return {
+        result: { occasion, status: "opened" },
+        emitted: emit(OccasionOpened, { ...data, occasion, kind: input.kind }, `open-${occasion}`),
+      };
+    };
+
     const notice = async (
       emit: <T>(type: RecordType<T>, data: T, key: string) => Promise<StoredRecord>,
       input: { key: string; kind: string; text: string; ends?: boolean },
       from: TurnAuthor,
       seed: string,
     ): Promise<{ occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" }> => {
-      const committed = [
-        [OccasionOpened, "opened"], [OccasionRepeated, "repeated"],
-        [OccasionEnded, "ended"], [OccasionIgnored, "none"],
-      ] as const;
-      for (const [type, status] of committed) {
-        const row = journal()?.find({ type: type.name, field: "notice", equals: seed })[0];
-        if (row === undefined) continue;
-        const data = type.schema.parse(row.data);
-        return { status, ...("occasion" in data && typeof data.occasion === "string" ? { occasion: data.occasion } : {}) };
-      }
-
-      const found = noticeOf(attention(), input);
-      const data = { key: input.key, notice: seed, text: input.text, from };
-      switch (found.kind) {
-        case "open": {
-          const occasion = idOf("occ", seed);
-          await emit(OccasionOpened, { ...data, occasion, kind: input.kind }, `open-${occasion}`);
-          return { occasion, status: "opened" };
-        }
-        case "repeat":
-          await emit(OccasionRepeated, { ...data, occasion: found.occasion }, `repeat-${found.occasion}`);
-          return { occasion: found.occasion, status: "repeated" };
-        case "end":
-          await emit(OccasionEnded, { ...data, occasion: found.occasion }, `end-${found.occasion}`);
-          return { occasion: found.occasion, status: "ended" };
-        case "none":
-          await emit(OccasionIgnored, { key: input.key, notice: seed }, "ignore");
-          return { status: "none" };
-      }
+      const planned = noticeEmit(api.db.client, input, from, seed, emit);
+      if (planned.emitted !== undefined) await planned.emitted;
+      return planned.result;
     };
 
     api.action(
@@ -378,7 +419,11 @@ export function rinPlugin(options: RinOptions): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           if (isCaseKey(input.key)) throw new RinRefusal("unknown", "tracked cases use rin.case actions");
-          return notice((type, data) => ctx.emit(type, data), input, authorOf(ctx.caller), String(ctx.operationId));
+          return ctx.db.transaction((tx) => {
+            const planned = noticeEmit(tx.client, input, authorOf(ctx.caller), String(ctx.operationId), (type, data) => tx.emit(type, data));
+            if (planned.emitted !== undefined) projectRecords(tx.client, [planned.emitted]);
+            return planned.result;
+          });
         },
       }),
     );
@@ -401,14 +446,14 @@ export function rinPlugin(options: RinOptions): Plugin {
       },
       endingOccasion: (id) => {
         const key = caseKey(id);
-        const occasion = attention().open.get(key);
-        return occasion === undefined ? undefined : { key, occasion, notice: `closed-${id}`, from: { kind: "niwa", by: "rin.case" } };
+        const found = findOpenOccasionByKey(api.db.client, key);
+        return found === undefined ? undefined : { key, occasion: found.occasion, notice: `closed-${id}`, from: { kind: "niwa", by: "rin.case" } };
       },
     });
 
-    const caseStillOpen = (subject: Subject, state = attention()): boolean => {
+    const caseStillOpen = (subject: Subject): boolean => {
       if (subject.kind !== "occasion") return true;
-      const occasion = state.occasions.get(subject.occasion);
+      const occasion = getOccasion(api.db.client, subject.occasion);
       return occasion === undefined || cases.hasOpenOccasion(occasion.key);
     };
 
@@ -417,14 +462,14 @@ export function rinPlugin(options: RinOptions): Plugin {
     api.on(OccasionOpened, { concurrency: { by: (data) => data.key } }, async (data, step, stored) => {
       if (!cases.hasOpenOccasion(data.key)) return;
       const occurrence = { key: data.key, occasion: data.occasion };
-      const previous = journal()?.find({ type: OccasionClaimed.name, field: "occasion", equals: data.occasion })[0];
-      const text = previous === undefined ? [
+      const existing = getOccasion(api.db.client, data.occasion);
+      const text = existing?.claimedText ?? [
         `Something happened (occasion ${data.occasion}, ${data.kind}): ${data.text}`,
         "",
         contextText(stored.at),
         "",
         `Decide with rin.attend on { kind: "occasion", occasion: "${data.occasion}" }.`,
-      ].join("\n") : OccasionClaimed.schema.parse(previous.data).text;
+      ].join("\n");
       try {
         await step.emit(OccasionClaimed, { ...occurrence, text }, { key: "claim" });
       } catch (error) {
@@ -463,15 +508,12 @@ export function rinPlugin(options: RinOptions): Plugin {
     // ---- her decisions --------------------------------------------------------------------------------------
 
     /** Is the subject one she can decide about: an occasion of hers that still holds, or a turn of her inbox? */
-    const known = (subject: Subject, state: AttentionState): boolean => {
+    const known = (client: DrizzleDb, subject: Subject): boolean => {
       if (subject.kind === "occasion") {
-        const occasion = state.occasions.get(subject.occasion);
-        return occasion !== undefined && state.open.get(occasion.key) === occasion.occasion && cases.hasOpenOccasion(occasion.key);
+        const occasion = getOccasion(client, subject.occasion);
+        return occasion !== undefined && occasion.status === "open" && cases.hasOpenOccasion(occasion.key);
       }
-      return (journal()?.find({ type: AgentTurnQueued.name, field: "turn", equals: subject.turn }) ?? []).some((stored) => {
-        const turn = stored.data as { agent?: unknown; turn?: unknown };
-        return turn.agent === RIN_AGENT && turn.turn === subject.turn;
-      });
+      return hasQueuedTurnForRin(client, subject.turn);
     };
 
     api.action(
@@ -483,36 +525,45 @@ export function rinPlugin(options: RinOptions): Plugin {
         run: (input, ctx) =>
           serially(async () => {
             if (whoIs(ctx.caller) !== "rin") throw new RinRefusal("not-rin", "only Rin decides what to do about what reaches her");
-            const state = attention();
-            if (!known(input.subject, state)) throw new RinRefusal("unknown", "there is no such occasion that holds, or turn of hers");
             const telling = input.decision === "next-contact" || input.decision === "now" || input.decision === "insist";
             if (telling && input.text === undefined) throw new RinRefusal("no-text", `"${input.decision}" needs the text the owner is to read`);
             if ((input.decision === "now" || input.decision === "insist") && say === undefined) throw new RinRefusal("unreachable", "No channel is configured for proactive messages; hold it for the owner’s next contact");
-            if (input.decision === "now" || input.decision === "next-contact") {
-              const refused = repeatRefusal(state, input.subject);
-              if (refused !== undefined) throw new RinRefusal("already-said", refused);
-            }
-            if (input.decision === "insist") {
-              const refused = insistRefusal(state, input.subject, input.rule, ruledIds());
-              if (refused !== undefined) throw new RinRefusal("insist", refused);
-            }
-            const decided = await ctx.emit(AttentionDecided, {
-              subject: input.subject,
-              decision: input.decision,
-              ...(input.text === undefined ? {} : { text: input.text }),
-              ...(input.rule === undefined ? {} : { rule: input.rule }),
+
+            return ctx.db.transaction((tx) => {
+              if (!known(tx.client, input.subject)) throw new RinRefusal("unknown", "there is no such occasion that holds, or turn of hers");
+              const presented = hasPresentedAbout(tx.client, input.subject);
+              if ((input.decision === "now" || input.decision === "next-contact") && presented) {
+                throw new RinRefusal("already-said", "this was already told to the owner: to raise it again, insist by a confirmed rule of the charter");
+              }
+              if (input.decision === "insist") {
+                if (input.rule === undefined) throw new RinRefusal("insist", "insisting names the rule of the charter it rests on");
+                if (getRule(tx.client, input.rule)?.status !== "ruled") throw new RinRefusal("insist", `"${input.rule}" is not a confirmed rule of the charter`);
+                if (!presented) throw new RinRefusal("insist", "the owner was not told this before: say it, do not insist");
+              }
+              const decided = tx.emit(AttentionDecided, {
+                subject: input.subject,
+                decision: input.decision,
+                ...(input.text === undefined ? {} : { text: input.text }),
+                ...(input.rule === undefined ? {} : { rule: input.rule }),
+              });
+              const said = getSaidWindowTimestamps(tx.client, decided.at, ceiling.windowMs);
+              const route = routeOf(input.decision, { at: decided.at, quiet, ceiling, said });
+              if (route.kind === "keep" || input.text === undefined) {
+                projectRecords(tx.client, [decided]);
+                return { decision: input.decision, outcome: "kept" as const };
+              }
+              // A decision about what already waits takes the place of the one that waits: one thing, one message.
+              const item = findPendingAbout(tx.client, input.subject) ?? idOf("att", String(ctx.operationId));
+              const rule = input.decision === "insist" && input.rule !== undefined ? { rule: input.rule } : {};
+              if (route.kind === "say") {
+                const sending = tx.emit(AttentionSending, { item, subject: input.subject, text: input.text, ...rule });
+                projectRecords(tx.client, [decided, sending]);
+                return { decision: input.decision, outcome: "sending" as const, item };
+              }
+              const held = tx.emit(AttentionHeld, { item, subject: input.subject, text: input.text, until: route.until, why: route.why, ...rule });
+              projectRecords(tx.client, [decided, held]);
+              return { decision: input.decision, outcome: "held" as const, item, why: route.why, ...(route.until === "quiet-end" ? { until: route.at } : {}) };
             });
-            const route = routeOf(input.decision, { at: decided.at, quiet, ceiling, said: state.said });
-            if (route.kind === "keep" || input.text === undefined) return { decision: input.decision, outcome: "kept" as const };
-            // A decision about what already waits takes the place of the one that waits: one thing, one message.
-            const item = pendingAbout(state, input.subject)?.item ?? idOf("att", String(ctx.operationId));
-            const rule = input.decision === "insist" && input.rule !== undefined ? { rule: input.rule } : {};
-            if (route.kind === "say") {
-              await ctx.emit(AttentionSending, { item, subject: input.subject, text: input.text, ...rule });
-              return { decision: input.decision, outcome: "sending" as const, item };
-            }
-            await ctx.emit(AttentionHeld, { item, subject: input.subject, text: input.text, until: route.until, why: route.why, ...rule });
-            return { decision: input.decision, outcome: "held" as const, item, why: route.why, ...(route.until === "quiet-end" ? { until: route.at } : {}) };
           }),
       }),
     );
@@ -549,9 +600,8 @@ export function rinPlugin(options: RinOptions): Plugin {
         await step(agentNotify, { agent: RIN_AGENT, text: `What you meant to tell the owner now may or may not have reached him (${firstLine(why)}); it is not sent again, and does not wait: ask him if it matters: ${firstLine(data.text)}` });
         return;
       }
-      const state = attention();
-      const occasion = data.subject.kind === "occasion" ? state.occasions.get(data.subject.occasion) : undefined;
-      if (occasion !== undefined && state.open.get(occasion.key) !== occasion.occasion) {
+      const occasion = data.subject.kind === "occasion" ? getOccasion(api.db.client, data.subject.occasion) : undefined;
+      if (occasion !== undefined && occasion.status !== "open") {
         // Its occasion ended meanwhile: there is nothing left to tell him.
         await step.emit(AttentionDropped, { item: data.item, occasion: occasion.occasion });
         return;
@@ -563,9 +613,11 @@ export function rinPlugin(options: RinOptions): Plugin {
     // At the end of his quiet hours what waited for it is said, as far as the ceiling allows.
     api.on(quietEnd, { id: "quiet-end" }, (_firing, step, stored) =>
       serially(async () => {
-        const state = attention();
-        const said = [...state.said];
-        for (const item of heldItems(state, "quiet-end").filter((item) => caseStillOpen(item.subject, state))) {
+        const said = getSaidWindowTimestamps(api.db.client, stored.at, ceiling.windowMs);
+        const items = listHeldItems(api.db.client, { until: "quiet-end" }).filter(
+          (item) => item.occasionKey === undefined || cases.hasOpenOccasion(item.occasionKey),
+        );
+        for (const item of items) {
           const route = say === undefined ? { kind: "hold", why: "undelivered" } as const : sayNow({ at: stored.at, quiet, ceiling, said });
           const rule = item.rule === undefined ? {} : { rule: item.rule };
           if (route.kind === "say") {
@@ -588,8 +640,9 @@ export function rinPlugin(options: RinOptions): Plugin {
     /** What waits is brought up at a contact: what was held before it. */
     const bring = (step: Step, contact: Contact, before: number): Promise<void> =>
       serially(async () => {
-        const state = attention();
-        const items = heldItems(state).filter((item) => item.seq < before && caseStillOpen(item.subject, state));
+        const items = listHeldItems(api.db.client, { beforeSeq: before }).filter(
+          (item) => item.occasionKey === undefined || cases.hasOpenOccasion(item.occasionKey),
+        );
         if (items.length > 0) await step.emit(AttentionBrought, { items: items.map((item) => item.item), contact });
       });
 
@@ -603,10 +656,11 @@ export function rinPlugin(options: RinOptions): Plugin {
     // record and her being told finds the record. An attach needs no telling: it answers with the briefing.
     api.on(AttentionBrought, { id: "brought-told" }, async (data, step) => {
       if (data.contact.kind !== "message") return;
-      const state = attention();
-      const lines = data.items.flatMap((id) => {
-        const item = state.items.get(id);
-        return item === undefined || !caseStillOpen(item.subject, state) ? [] : [`- ${item.text}${countText(state, item)}`];
+      const items = listBroughtItemsDetail(api.db.client, data.items);
+      const lines = items.flatMap((item) => {
+        if (item.occasionKey !== undefined && !cases.hasOpenOccasion(item.occasionKey)) return [];
+        const suffix = item.count !== undefined && item.count > 1 ? ` (came up ${item.count} times)` : "";
+        return [`- ${item.text}${suffix}`];
       });
       if (lines.length === 0) return;
       await step(agentNotify, { agent: RIN_AGENT, text: ["The owner is in touch now. What you held for him, to bring up as it fits:", ...lines].join("\n") });
@@ -624,17 +678,9 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => {
-          const decided = new Set((journal()?.since(seq(0), [AttentionDecided.name]) ?? []).flatMap((stored) => {
-            const parsed = AttentionDecided.schema.safeParse(stored.data);
-            return parsed.success && parsed.data.subject.kind === "turn" ? [parsed.data.subject.turn] : [];
-          }));
-          const turns = (journal()?.find({ type: AgentTurnQueued.name, field: "agent", equals: RIN_AGENT }) ?? []).flatMap((stored) => {
-            const turn = AgentTurnQueued.schema.safeParse(stored.data);
-            return turn.success ? [{ turn: turn.data.turn, kind: turn.data.kind, from: turn.data.author, text: firstLine(turn.data.text, 300), decided: decided.has(turn.data.turn) }] : [];
-          });
-          return { turns: turns.filter((one) => input.decided === undefined ? !one.decided : one.decided === input.decided).reverse().slice(0, input.limit) };
-        },
+        run: async (input) => ({
+          turns: listInboxTurns(api.db.client, { decided: input.decided, limit: input.limit }),
+        }),
       }),
     );
 
@@ -645,34 +691,7 @@ export function rinPlugin(options: RinOptions): Plugin {
         world: "niwa",
         run: async (input, ctx) => {
           if (whoIs(ctx.caller) !== "owner") throw new RinRefusal("not-owner", "Only the owner can read this conversation");
-          const rows = journal()?.since(seq(0), [MessageSent.name, AgentTurnDelivered.name, AgentTurnFailed.name, AgentTurnReplied.name]) ?? [];
-          type Entry = { id: string; turn: string; from: "owner" | "rin"; text: string; at: number; delivery?: Delivery };
-          const messages: Entry[] = [];
-          const incoming = new Map<string, Entry>();
-          for (const stored of rows) {
-            if (stored.type === MessageSent.name) {
-              const data = MessageEnvelope.parse(stored.data);
-              if (data.from.kind !== "owner" || data.to.kind !== "agent" || data.to.id !== RIN_AGENT ||
-                  data.replyTo?.channel !== "cockpit" || data.replyTo.conversation !== input.conversation) continue;
-              const message: Entry = { id: data.id, turn: data.id, from: "owner", text: contentText(data), at: stored.at, delivery: "waiting" };
-              incoming.set(data.id, message);
-              messages.push(message);
-            } else if (stored.type === AgentTurnReplied.name) {
-              const data = AgentTurnReplied.schema.parse(stored.data);
-              if (data.agent !== RIN_AGENT || data.replyTo.channel !== "cockpit" ||
-                  data.replyTo.conversation !== input.conversation || !incoming.has(data.turn)) continue;
-              messages.push({ id: String(stored.id), turn: data.turn, from: "rin", text: data.text, at: stored.at });
-            } else if (stored.type === AgentTurnDelivered.name) {
-              const data = AgentTurnDelivered.schema.parse(stored.data);
-              const entry = data.agent === RIN_AGENT ? incoming.get(data.turn) : undefined;
-              if (entry !== undefined) entry.delivery = "delivered";
-            } else {
-              const data = AgentTurnFailed.schema.parse(stored.data);
-              const entry = data.agent === RIN_AGENT ? incoming.get(data.turn) : undefined;
-              if (entry !== undefined && entry.delivery !== "delivered") entry.delivery = data.status;
-            }
-          }
-          return { messages: messages.slice(-input.limit) };
+          return { messages: listConversationMessages(api.db.client, input.conversation, input.limit) };
         },
       }),
     );
@@ -684,16 +703,16 @@ export function rinPlugin(options: RinOptions): Plugin {
         world: "niwa",
         run: async () => {
           const at = now();
-          const state = attention();
           const ends = quietEnds(at, quiet);
+          const left = Math.max(0, ceiling.count - countSaidInWindow(api.db.client, at, ceiling.windowMs));
           return {
             at,
-            working: workingNow(rowsOf(PRESENCE_TYPES)),
+            working: listWorkingNow(api.db.client),
             quiet: { now: inQuietHours(at, quiet), from: quiet.from, to: quiet.to, ...(ends === undefined ? {} : { ends }) },
-            ceiling: { count: ceiling.count, windowMs: ceiling.windowMs, left: ceilingLeft(state.said, at, ceiling) },
-            charter: [...charter().rules.values()].filter((rule) => rule.status === "ruled" || rule.status === "learned" || rule.status === "proposed").map(ruleView),
-            occasions: openOccasions(state),
-            held: heldItems(state).map((item) => itemView(state, item)),
+            ceiling: { count: ceiling.count, windowMs: ceiling.windowMs, left },
+            charter: listRules(api.db.client, ["ruled", "learned", "proposed"]).map(ruleView),
+            occasions: listOpenOccasions(api.db.client),
+            held: listHeldItemsForContext(api.db.client),
           };
         },
       }),
@@ -704,14 +723,10 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => {
-          const state = attention();
-          const items = [...state.items.values()]
-            .filter((item) => input.status === undefined || item.status === input.status)
-            .sort((a, b) => b.at - a.at || b.seq - a.seq)
-            .map((item) => itemView(state, item));
-          return { items, occasions: openOccasions(state) };
-        },
+        run: async (input) => ({
+          items: listAttentionItems(api.db.client, input.status),
+          occasions: listOpenOccasions(api.db.client),
+        }),
       }),
     );
 
@@ -723,9 +738,9 @@ export function rinPlugin(options: RinOptions): Plugin {
         run: async (input, ctx) => {
           if (input.agent !== RIN_AGENT) return { text: "" };
           const sections: string[] = [];
-          const held = briefingText(attention());
+          const held = listBriefingText(api.db.client);
           if (held !== "") sections.push(held);
-          const waiting = [...charter().rules.values()].filter((rule) => rule.status === "proposed");
+          const waiting = listRules(api.db.client, ["proposed"]);
           if (waiting.length > 0) sections.push(["Rules of her charter that wait for your word:", ...waiting.map((rule) => `- ${rule.text}`)].join("\n"));
           if (ctx.caller.kind !== "client" || whoIs(ctx.caller) !== "other") {
             const tracked = cases.list();
@@ -754,10 +769,10 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async () => {
-          const state = charter();
-          return { rules: [...state.rules.values()].map(ruleView), corrections: state.corrections.map((one) => correctionView(one, whatOf(one))) };
-        },
+        run: async () => ({
+          rules: listRules(api.db.client).map(ruleView),
+          corrections: listCorrections(api.db.client).map((one) => correctionView(one, whatOf(one))),
+        }),
       }),
     );
 
@@ -802,19 +817,22 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           const who = whoIs(ctx.caller);
           if (who === "other") throw new RinRefusal("not-owner", "a correction is the owner's: only he, or Rin from his words, writes one");
           if (who === "rin" && (input.source === undefined || ownerWords(input.source) === undefined)) {
             throw new RinRefusal("not-his-words", "Rin writes a correction only from the owner's own words: give the id of the record that holds them");
           }
           const correction = idOf("cor", String(ctx.operationId));
-          await ctx.emit(Corrected, {
-            correction,
-            about: input.about,
-            what: input.what,
-            by: who === "owner" ? owner : agentAddress(RIN_AGENT),
-            ...(input.source === undefined ? {} : { source: input.source }),
+          ctx.db.transaction((tx) => {
+            const rec = tx.emit(Corrected, {
+              correction,
+              about: input.about,
+              what: input.what,
+              by: who === "owner" ? owner : agentAddress(RIN_AGENT),
+              ...(input.source === undefined ? {} : { source: input.source }),
+            });
+            projectRecords(tx.client, [rec]);
           });
           return { correction };
         },
@@ -826,20 +844,22 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           if (whoIs(ctx.caller) !== "owner") throw new RinRefusal("not-owner", "only the owner waves away what Rin tells him");
-          const state = attention();
-          const item = state.items.get(input.item);
-          if (item === undefined) throw new RinRefusal("unknown", `there is no item "${input.item}"`);
-          const dismissed = await ctx.emit(AttentionDismissed, { item: input.item, ...(input.reason === undefined ? {} : { reason: input.reason }) });
-          const kind = item.subject.kind === "occasion" ? state.occasions.get(item.subject.occasion)?.kind : undefined;
           const correction = idOf("cor", String(ctx.operationId));
-          await ctx.emit(Corrected, {
-            correction,
-            about: kind === undefined ? "attention" : `attention.${kind}`,
-            what: `The owner waved away what you told him: "${firstLine(item.text)}"${input.reason === undefined ? "" : `, saying: ${input.reason}`}`,
-            by: { kind: "niwa", by: "rin.attention.dismiss" },
-            source: String(dismissed.id),
+          ctx.db.transaction((tx) => {
+            const item = getAttentionItem(tx.client, input.item);
+            if (item === undefined) throw new RinRefusal("unknown", `there is no item "${input.item}"`);
+            const dismissed = tx.emit(AttentionDismissed, { item: input.item, ...(input.reason === undefined ? {} : { reason: input.reason }) });
+            const kind = item.subjectKind === "occasion" ? getOccasion(tx.client, item.subjectId)?.kind : undefined;
+            const corrected = tx.emit(Corrected, {
+              correction,
+              about: kind === undefined ? "attention" : `attention.${kind}`,
+              what: `The owner waved away what you told him: "${firstLine(item.text)}"${input.reason === undefined ? "" : `, saying: ${input.reason}`}`,
+              by: { kind: "niwa", by: "rin.attention.dismiss" },
+              source: String(dismissed.id),
+            });
+            projectRecords(tx.client, [dismissed, corrected]);
           });
           return { item: input.item, correction };
         },
@@ -941,7 +961,7 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     // Corrections about one thing that repeat make a rule due; the record, not this handler, tells her.
     api.on(Corrected, { id: "consolidate", concurrency: { by: (data) => data.about } }, async (data, step) => {
-      const due = dueFor(charter(), data.about, ruleAfter);
+      const due = findDueCorrections(api.db.client, data.about, ruleAfter);
       if (due === undefined) return;
       try {
         await step.emit(CharterDue, { about: data.about, corrections: due, ...(charterMode === "auto" ? { mode: charterMode } : {}) });
@@ -952,7 +972,7 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     // She is asked for a rule from the record of what is due, so that a restart between the two does not lose the ask.
     api.on(CharterDue, { id: "rule-due" }, async (data, step) => {
-      const lines = charter().corrections.filter((one) => data.corrections.includes(one.correction)).map((one) => `- ${one.correction}: ${one.what}${one.note === undefined ? "" : " (what he changed is in rin.charter)"}`);
+      const lines = listCorrectionsByIds(api.db.client, data.corrections).map((one) => `- ${one.correction}: ${one.what}${one.note === undefined ? "" : " (what he changed is in rin.charter)"}`);
       await step(agentNotify, {
         agent: RIN_AGENT,
         text: [
@@ -971,20 +991,24 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           const who = whoIs(ctx.caller);
           if (who === "other") throw new RinRefusal("not-owner", "only Rin or the owner proposes a rule of her charter");
           const rule = idOf("rule", String(ctx.operationId));
           const proposal = { rule, about: input.about, text: input.text, corrections: input.corrections, by: who === "owner" ? owner : agentAddress(RIN_AGENT) };
-          if (who === "owner") {
-            await ctx.emitAll([
-              { type: CharterProposed, data: proposal },
-              { type: CharterRuled, data: { rule, about: input.about, by: owner } },
-            ]);
-            return { rule, status: "ruled" as const };
-          }
-          await ctx.emit(CharterProposed, proposal);
-          return { rule, status: "proposed" as const };
+          return ctx.db.transaction((tx) => {
+            if (who === "owner") {
+              const recs = tx.emitAll([
+                { type: CharterProposed, data: proposal },
+                { type: CharterRuled, data: { rule, about: input.about, by: owner } },
+              ]);
+              projectRecords(tx.client, recs);
+              return { rule, status: "ruled" as const };
+            }
+            const rec = tx.emit(CharterProposed, proposal);
+            projectRecords(tx.client, [rec]);
+            return { rule, status: "proposed" as const };
+          });
         },
       }),
     );
@@ -993,47 +1017,48 @@ export function rinPlugin(options: RinOptions): Plugin {
       recovery: "repeat",
       effect: "record",
       world: "niwa",
-      run: async (input, ctx) => {
+      run: (input, ctx) => {
         if (whoIs(ctx.caller) !== "rin") throw new RinRefusal("not-rin", "only Rin learns communication preferences");
         const rule = idOf("rule", String(ctx.operationId));
-        if (journal()?.find({ type: CharterLearned.name, field: "rule", equals: rule })[0] !== undefined) {
+        return ctx.db.transaction((tx) => {
+          if (getRule(tx.client, rule) !== undefined) {
+            return { rule, status: "learned" as const };
+          }
+          if (charterMode !== "auto") throw new RinRefusal("charter-ask", "learning communication preferences requires auto charter mode");
+
+          const evidence = new Map<string, { correction: string; record: string; source: string }>();
+          for (const id of new Set(input.corrections)) {
+            const correction = getCorrection(tx.client, id);
+            if (correction === undefined || correction.about !== input.about) {
+              throw new RinRefusal("charter-evidence", `Correction ${id} does not support topic ${input.about}`);
+            }
+            let proof = correction.source === undefined ? undefined : ownerWords(correction.source);
+            if (proof === undefined && correction.by.kind === "owner") proof = { key: correction.recordId, record: correction.recordId };
+            if (proof === undefined && correction.by.kind === "niwa" && input.basis === "pattern" && correction.source !== undefined) {
+              const fact = byRecordId(correction.source);
+              if (fact !== undefined) proof = { key: String(fact.id), record: String(fact.id) };
+            }
+            if (proof === undefined) throw new RinRefusal("charter-evidence", `Correction ${id} needs a record of the owner's feedback`);
+            if (!evidence.has(proof.key)) evidence.set(proof.key, { correction: id, record: proof.record, source: proof.key });
+          }
+          const needed = input.basis === "explicit" ? 1 : Math.max(2, ruleAfter);
+          if (evidence.size < needed) throw new RinRefusal("charter-evidence", `Learning requires ${needed} distinct records of owner feedback`);
+
+          const existing = findLearnedRule(tx.client, input.about, input.preference);
+          if (existing !== undefined) return { rule: existing.rule, status: "learned" as const };
+          try {
+            const rec = tx.emit(CharterLearned, {
+              rule, about: input.about, preference: input.preference, basis: input.basis, evidence: [...evidence.values()], by: { kind: "agent", id: RIN_AGENT },
+            });
+            projectRecords(tx.client, [rec]);
+          } catch (error) {
+            if (!(error instanceof RecordRefused) || error.code !== "learned-exists") throw error;
+            const winner = findLearnedRule(tx.client, input.about, input.preference);
+            if (winner === undefined) throw error;
+            return { rule: winner.rule, status: "learned" as const };
+          }
           return { rule, status: "learned" as const };
-        }
-        if (charterMode !== "auto") throw new RinRefusal("charter-ask", "learning communication preferences requires auto charter mode");
-
-        const evidence = new Map<string, { correction: string; record: string; source: string }>();
-        for (const id of new Set(input.corrections)) {
-          const row = journal()?.find({ type: Corrected.name, field: "correction", equals: id })[0];
-          const correction = row === undefined ? undefined : Corrected.schema.parse(row.data);
-          if (row === undefined || correction?.about !== input.about) {
-            throw new RinRefusal("charter-evidence", `Correction ${id} does not support topic ${input.about}`);
-          }
-          let proof = correction.source === undefined ? undefined : ownerWords(correction.source);
-          if (proof === undefined && correction.by.kind === "owner") proof = { key: String(row.id), record: String(row.id) };
-          if (proof === undefined && correction.by.kind === "niwa" && input.basis === "pattern" && correction.source !== undefined) {
-            const fact = byRecordId(correction.source);
-            if (fact !== undefined) proof = { key: String(fact.id), record: String(fact.id) };
-          }
-          if (proof === undefined) throw new RinRefusal("charter-evidence", `Correction ${id} needs a record of the owner's feedback`);
-          if (!evidence.has(proof.key)) evidence.set(proof.key, { correction: id, record: proof.record, source: proof.key });
-        }
-        const needed = input.basis === "explicit" ? 1 : Math.max(2, ruleAfter);
-        if (evidence.size < needed) throw new RinRefusal("charter-evidence", `Learning requires ${needed} distinct records of owner feedback`);
-
-        const existingPreference = () => learnedRules(charter()).find((one) => one.about === input.about && one.learning?.preference === input.preference);
-        const existing = existingPreference();
-        if (existing !== undefined) return { rule: existing.rule, status: "learned" as const };
-        try {
-          await ctx.emit(CharterLearned, {
-            rule, about: input.about, preference: input.preference, basis: input.basis, evidence: [...evidence.values()], by: { kind: "agent", id: RIN_AGENT },
-          });
-        } catch (error) {
-          if (!(error instanceof RecordRefused) || error.code !== "learned-exists") throw error;
-          const winner = existingPreference();
-          if (winner === undefined) throw error;
-          return { rule: winner.rule, status: "learned" as const };
-        }
-        return { rule, status: "learned" as const };
+        });
       },
     }));
 
@@ -1070,13 +1095,18 @@ export function rinPlugin(options: RinOptions): Plugin {
           if (!input.plugin.startsWith("rin/")) throw new RinRefusal("not-her-group", `a plugin of hers has a name that begins with rin/, not "${input.plugin}"`);
           if (!isAbsolute(input.module)) throw new RinRefusal("unknown", "give the module as an absolute path");
           const edit = idOf("edit", String(ctx.operationId));
-          const existing = journal()?.find({ type: SelfEditProposed.name, field: "edit", equals: edit })[0];
-          if (existing !== undefined) return { edit, hash: SelfEditProposed.schema.parse(existing.data).hash };
+          const existing = getSelfEdit(api.db.client, edit);
+          if (existing !== undefined) return { edit, hash: existing.hash };
           const bytes = await readFile(input.module).catch(() => undefined);
           if (bytes === undefined) throw new RinRefusal("unknown", `cannot read the module ${input.module}`);
           const hash = createHash("sha256").update(bytes).digest("hex");
-          await ctx.emit(SelfEditProposed, { edit, plugin: input.plugin, module: input.module, hash, why: input.why, mode: selfEdit });
-          return { edit, hash };
+          return ctx.db.transaction((tx) => {
+            const again = getSelfEdit(tx.client, edit);
+            if (again !== undefined) return { edit, hash: again.hash };
+            const rec = tx.emit(SelfEditProposed, { edit, plugin: input.plugin, module: input.module, hash, why: input.why, mode: selfEdit });
+            projectRecords(tx.client, [rec]);
+            return { edit, hash };
+          });
         },
       }),
     );
@@ -1129,38 +1159,7 @@ export function rinPlugin(options: RinOptions): Plugin {
       world: "niwa",
       run: async (_input, ctx) => {
         if (whoIs(ctx.caller) !== "owner") throw new RinRefusal("not-owner", "Only the owner can read the self-edit history");
-        const rows = journal()?.since(seq(0), [
-          SelfEditProposed.name, SelfEditClaimed.name, SelfEditSettled.name, CORE_TYPES.pluginInstalled, CORE_TYPES.pluginUninstalled,
-        ]) ?? [];
-        type Result = ReturnType<typeof rinSelfHistory.output.parse>;
-        const edits = new Map<string, Result["edits"][number]>();
-        const installed = new Map<string, Result["installed"][number]>();
-        const proposed = new Set<string>();
-        for (const row of rows) {
-          if (row.type === SelfEditProposed.name) {
-            const data = SelfEditProposed.schema.parse(row.data);
-            edits.set(data.edit, { ...data, at: row.at, status: "pending" });
-            proposed.add(`${data.plugin}:${data.hash}`);
-          } else if (row.type === SelfEditClaimed.name) {
-            const edit = edits.get(SelfEditClaimed.schema.parse(row.data).edit);
-            if (edit !== undefined) edit.status = "installing";
-          } else if (row.type === SelfEditSettled.name) {
-            const data = SelfEditSettled.schema.parse(row.data);
-            const edit = edits.get(data.edit);
-            if (edit !== undefined) {
-              edit.status = data.outcome;
-              if (data.detail !== undefined) edit.detail = data.detail;
-            }
-          } else if (row.type === CORE_TYPES.pluginInstalled) {
-            const data = pluginInstall.output.parse(row.data);
-            if (proposed.has(`${data.plugin}:${data.hash}`)) installed.set(data.plugin, data);
-            else installed.delete(data.plugin);
-          } else {
-            const data = row.data as { plugin: string };
-            installed.delete(data.plugin);
-          }
-        }
-        return { mode: selfEdit, edits: [...edits.values()].reverse(), installed: [...installed.values()] };
+        return listSelfHistory(api.db.client, selfEdit);
       },
     }));
 
@@ -1169,25 +1168,26 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           if (whoIs(ctx.caller) !== "owner") throw new RinRefusal("not-owner", "only the owner takes a rule out of Rin's charter");
-          const rule = charter().rules.get(input.rule);
-          if (rule === undefined) throw new RinRefusal("unknown", `"${input.rule}" is not a rule of the charter`);
-          await ctx.emit(CharterRetired, { rule: input.rule, about: rule.about, ...(input.reason === undefined ? {} : { reason: input.reason }) });
+          ctx.db.transaction((tx) => {
+            const rule = getRule(tx.client, input.rule);
+            if (rule === undefined) throw new RinRefusal("unknown", `"${input.rule}" is not a rule of the charter`);
+            const rec = tx.emit(CharterRetired, { rule: input.rule, about: rule.about, ...(input.reason === undefined ? {} : { reason: input.reason }) });
+            projectRecords(tx.client, [rec]);
+          });
           return { rule: input.rule };
         },
       }),
     );
 
     api.summarize(() => {
-      const state = attention();
-      return { held: heldItems(state).length, occasions: state.open.size, rules: ruledRules(charter()).length };
+      if (!api.db.open) return { held: 0, occasions: 0, rules: 0 };
+      return {
+        held: heldItemCount(api.db.client),
+        occasions: openOccasionCount(api.db.client),
+        rules: ruledRuleCount(api.db.client),
+      };
     });
-
-    /** How often the occasion of an item came up, as a few words after it. */
-    function countText(state: AttentionState, item: Item): string {
-      const count = item.subject.kind === "occasion" ? state.occasions.get(item.subject.occasion)?.count : undefined;
-      return count !== undefined && count > 1 ? ` (came up ${count} times)` : "";
-    }
   });
 }

@@ -1,6 +1,6 @@
 import { AgentTurnReplied } from "@niwa-labs/agent/records";
 import type { TurnAuthor } from "@niwa-labs/agent/records";
-import { action, recordId, seq } from "@niwa-labs/core";
+import { action } from "@niwa-labs/core";
 import type { Caller, JournalReader, Step, StoredRecord } from "@niwa-labs/core";
 import type { PluginApi } from "@niwa-labs/plugin";
 import { RequestAnswered } from "@niwa-labs/requests/records";
@@ -9,6 +9,8 @@ import type { z } from "zod";
 
 import { CaseClosed, CaseTracked, rinCaseClose, rinCaseList, rinCaseTrack } from "./case-records.ts";
 import type { CaseId, CaseSignal } from "./case-records.ts";
+import { findOpenCasesByRequest, findOpenCasesByTurn, getCase, listOpenCases, projectRecords } from "./db.ts";
+import type { CaseRow } from "./db.ts";
 import { OccasionEnded } from "./records.ts";
 
 const CASE_KEY_PREFIX = "rin:case:";
@@ -35,12 +37,9 @@ export function installCases(api: PluginApi, dependencies: Cases) {
   api.declare(CaseTracked, CaseClosed);
   api.needs({ actions: [timerSleepRequest] });
 
-  const trackedById = (id: CaseId): Tracked | undefined => {
-    const row = journal()?.find({ type: CaseTracked.name, field: "case", equals: id })[0];
-    return row === undefined ? undefined : CaseTracked.schema.parse(row.data);
-  };
-  const closed = (id: CaseId): boolean =>
-    (journal()?.find({ type: CaseClosed.name, field: "case", equals: id }).length ?? 0) > 0;
+  const trackedById = (id: CaseId): CaseRow | undefined =>
+    api.db.open ? getCase(api.db.client, id) : undefined;
+  const closed = (id: CaseId): boolean => trackedById(id)?.status === "closed";
   const signalRecord = (signal: CaseSignal | undefined): StoredRecord | undefined => {
     if (signal === undefined) return undefined;
     if (signal.kind === "request-answered") {
@@ -50,16 +49,13 @@ export function installCases(api: PluginApi, dependencies: Cases) {
     return journal()?.find({ type: AgentTurnReplied.name, field: "turn", equals: signal.turn })
       .find((row) => AgentTurnReplied.schema.parse(row.data).agent === signal.agent);
   };
-  const open = (item: Tracked): boolean => !closed(item.case) && signalRecord(item.signal) === undefined;
+  const open = (item: CaseRow): boolean => item.status === "open" && signalRecord(item.signal) === undefined;
   const hasOpenOccasion = (key: string): boolean => {
     if (!isCaseKey(key)) return true;
     const item = trackedById(key.slice(CASE_KEY_PREFIX.length));
     return item !== undefined && open(item);
   };
-  const list = () => (journal()?.since(seq(0), [CaseTracked.name]) ?? [])
-    .map((row) => CaseTracked.schema.parse(row.data))
-    .filter(open)
-    .sort((a, b) => a.due - b.due || a.case.localeCompare(b.case));
+  const list = () => (api.db.open ? listOpenCases(api.db.client).filter(open) : []);
 
   const closing = (data: Closed) => {
     const close = { type: CaseClosed, data };
@@ -71,11 +67,15 @@ export function installCases(api: PluginApi, dependencies: Cases) {
     recovery: "repeat",
     effect: "record",
     world: "niwa",
-    run: async (input, ctx) => {
+    run: (input, ctx) => {
       const by = checkCaller(ctx.caller);
       const id = makeId(String(ctx.operationId));
-      const previous = journal()?.get(recordId(`${ctx.operationId}/emit/1`));
-      if (previous?.type !== CaseTracked.name) await ctx.emit(CaseTracked, { ...input, case: id, by });
+      ctx.db.transaction((tx) => {
+        if (getCase(tx.client, id) === undefined) {
+          const rec = tx.emit(CaseTracked, { ...input, case: id, by });
+          projectRecords(tx.client, [rec]);
+        }
+      });
       return { case: id };
     },
   }));
@@ -85,8 +85,14 @@ export function installCases(api: PluginApi, dependencies: Cases) {
     world: "niwa",
     run: (input, ctx) => serially(async () => {
       const by = checkCaller(ctx.caller);
-      if (trackedById(input.case) === undefined) throw unknownCase(input.case);
-      if (!closed(input.case)) await ctx.emitAll<Closing>(closing({ ...input, by }));
+      ctx.db.transaction((tx) => {
+        const item = getCase(tx.client, input.case);
+        if (item === undefined) throw unknownCase(input.case);
+        if (item.status === "open") {
+          const recs = tx.emitAll<Closing>(closing({ ...input, by }));
+          projectRecords(tx.client, recs);
+        }
+      });
       return { case: input.case };
     }),
   }));
@@ -96,31 +102,33 @@ export function installCases(api: PluginApi, dependencies: Cases) {
     world: "niwa",
     run: (_input, ctx) => {
       checkCaller(ctx.caller);
-      return { cases: list().map(({ by: _by, ...item }) => item) };
+      return {
+        cases: list().map(({ by: _by, status: _status, ...item }) => item),
+      };
     },
   }));
 
-  const closeFrom = async (item: Tracked, record: StoredRecord, step: Step): Promise<void> => {
+  const closeFrom = async (item: CaseRow, record: StoredRecord, step: Step): Promise<void> => {
     if (closed(item.case)) return;
     const data: Closed = { case: item.case, by: moduleAuthor, signalRecord: String(record.id) };
     await step.emitAll<Closing>(closing(data), { key: `close-${item.case}` });
   };
-  const closeMatches = (step: Step, row: StoredRecord, field: string, value: string): Promise<void> => serially(async () => {
-    for (const match of journal()?.find({ type: CaseTracked.name, field, equals: value }) ?? []) {
-      const item = CaseTracked.schema.parse(match.data);
+  const closeMatches = (step: Step, row: StoredRecord, matches: readonly CaseRow[]): Promise<void> => serially(async () => {
+    for (const item of matches) {
       if (signalRecord(item.signal)?.id === row.id) await closeFrom(item, row, step);
     }
   });
   api.on(RequestAnswered, { id: "case-request-answered" }, (answer, step, row) =>
-    closeMatches(step, row, "signal.request", answer.id));
+    closeMatches(step, row, api.db.open ? findOpenCasesByRequest(api.db.client, answer.id) : []));
   api.on(AgentTurnReplied, { id: "case-agent-replied" }, (reply, step, row) =>
-    closeMatches(step, row, "signal.turn", reply.turn));
+    closeMatches(step, row, api.db.open ? findOpenCasesByTurn(api.db.client, reply.turn, reply.agent) : []));
 
   api.on(CaseTracked, { id: "case-deadline", requires: SLEEP_NEEDS }, (item, step) => serially(async () => {
     if (closed(item.case)) return;
     const signal = signalRecord(item.signal);
     if (signal !== undefined) {
-      await closeFrom(item, signal, step);
+      const current = trackedById(item.case);
+      if (current !== undefined) await closeFrom(current, signal, step);
       return;
     }
     await step(timerSleepRequest, { key: caseKey(item.case), at: item.due }, { key: "case-deadline" });
@@ -130,7 +138,7 @@ export function installCases(api: PluginApi, dependencies: Cases) {
     if (!isCaseKey(key)) return;
     return serially(async () => {
       const item = trackedById(key.slice(CASE_KEY_PREFIX.length));
-      if (item === undefined || closed(item.case) || row.at < item.due) return;
+      if (item === undefined || item.status === "closed" || row.at < item.due) return;
       // A typed answer may already be committed even if its handler hasn't run yet.
       const signal = signalRecord(item.signal);
       if (signal !== undefined) await closeFrom(item, signal, step);
