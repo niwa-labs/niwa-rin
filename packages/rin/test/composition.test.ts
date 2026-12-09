@@ -150,6 +150,7 @@ test("Cockpit submits a routed message and reads the reply from the session that
   cleanups.push(() => rinSession.close());
   await expect(owner.call(actionName("agent.reply"), { turn: message, text: "Forged" })).rejects.toThrow("Only the session");
   await rinSession.call(actionName("agent.reply"), { turn: message, text: "The cutover landed." });
+  await eventually(async () => (await owner.call(rinConversation, {})).messages.length === 2);
   expect((await owner.call(rinConversation, {})).messages).toMatchObject([
     { turn: message, from: "owner", text: "What shipped?", delivery: "delivered" },
     { turn: message, from: "rin", text: "The cutover landed." },

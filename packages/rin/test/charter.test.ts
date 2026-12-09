@@ -7,11 +7,11 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { charterText, ruleView } from "../src/charter.ts";
 import {
   RIN_MIGRATIONS,
-  applyCommittedRecord,
   findDueCorrections,
   getRule,
   listCorrections,
   listRules,
+  markCorrectionsAsked,
   updateCharterRuleStatus,
   writeCharterProposed,
   writeCorrection,
@@ -52,13 +52,7 @@ describe("consolidation", () => {
     try {
       writeCorrection(db.client, { correction: corId(1), about: "attention.ci", what: "a", by: owner }, { recordId: "rec-1", at: 1000, seq: 1 });
       writeCorrection(db.client, { correction: corId(2), about: "attention.ci", what: "b", by: owner }, { recordId: "rec-2", at: 2000, seq: 2 });
-      applyCommittedRecord(db.client, {
-        id: "rec-due" as never,
-        type: "rin.charter.due" as never,
-        data: { about: "attention.ci", corrections: [corId(1), corId(2)] },
-        at: 3000 as never,
-        seq: 3 as never,
-      });
+      markCorrectionsAsked(db.client, "attention.ci", [corId(1), corId(2)]);
       writeCorrection(db.client, { correction: corId(3), about: "attention.ci", what: "c", by: owner }, { recordId: "rec-4", at: 4000, seq: 4 });
       expect(findDueCorrections(db.client, "attention.ci", 2)).toBeUndefined();
 

@@ -4,7 +4,14 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 
-import { RIN_MIGRATIONS, applyCommittedRecord, listWorkingNow } from "../src/db.ts";
+import {
+  RIN_MIGRATIONS,
+  listWorkingNow,
+  markPresenceActivity,
+  markPresenceClosed,
+  upsertPresenceAttached,
+} from "../src/db.ts";
+import { sessionNameOf } from "../src/presence.ts";
 
 function openTestDb() {
   const sqlite = new Database(":memory:");
@@ -14,10 +21,29 @@ function openTestDb() {
   return { client: drizzle(sqlite), close: () => sqlite.close() };
 }
 
-function applyAll(client: ReturnType<typeof openTestDb>["client"], events: Array<[string, unknown]>) {
+function applyAll(client: ReturnType<typeof openTestDb>["client"], events: Array<[string, Record<string, unknown>]>) {
   for (const [index, [type, data]] of events.entries()) {
     const seq = index + 1;
-    applyCommittedRecord(client, { id: `rec-${seq}` as never, type: type as never, data, at: seq * 1000 as never, seq: seq as never });
+    switch (type) {
+      case "agent.attached":
+        upsertPresenceAttached(client, data as { agent: string; session: string; cwd: string }, seq);
+        break;
+      case "agent.detached":
+        markPresenceClosed(client, String(data.session));
+        break;
+      case "history.session.ended": {
+        const name = sessionNameOf(data.session);
+        if (name !== undefined) markPresenceClosed(client, name);
+        break;
+      }
+      case "history.session.paused":
+        markPresenceActivity(client, data.session, true);
+        break;
+      case "history.session.seen":
+      case "session.progress":
+        markPresenceActivity(client, data.session, false);
+        break;
+    }
   }
 }
 

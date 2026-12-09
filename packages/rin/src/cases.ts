@@ -1,14 +1,14 @@
 import { AgentTurnReplied } from "@niwa-labs/agent/records";
 import type { TurnAuthor } from "@niwa-labs/agent/records";
-import { action } from "@niwa-labs/core";
+import { action, actionRef } from "@niwa-labs/core";
 import type { Caller, JournalReader, Step, StoredRecord } from "@niwa-labs/core";
-import type { PluginApi } from "@niwa-labs/plugin";
+import type { ActionDbTransaction, DrizzleDb, PluginApi } from "@niwa-labs/plugin";
 import { RequestAnswered } from "@niwa-labs/requests/records";
 import { SLEEP_NEEDS, SleepRequested, TimerSlept, timerSleepRequest } from "@niwa-labs/timer";
-import type { z } from "zod";
+import { z } from "zod";
 
-import { CaseClosed, CaseTracked, rinCaseClose, rinCaseList, rinCaseTrack } from "./case-records.ts";
-import type { CaseId, CaseSignal } from "./case-records.ts";
+import { CaseClosed, CaseId, CaseTracked, rinCaseClose, rinCaseList, rinCaseTrack } from "./case-records.ts";
+import type { CaseSignal } from "./case-records.ts";
 import { findOpenCasesByRequest, findOpenCasesByTurn, getCase, listOpenCases, writeCaseClosed, writeCaseTracked, writeOccasionEnded } from "./db.ts";
 import type { CaseRow } from "./db.ts";
 import { OccasionEnded } from "./records.ts";
@@ -29,11 +29,18 @@ interface Cases {
   makeId: (seed: string) => CaseId;
   unknownCase: (caseId: CaseId) => Error;
   openOccasion: (step: Step, item: Tracked) => Promise<void>;
-  endingOccasion: (id: CaseId) => z.output<typeof OccasionEnded.schema> | undefined;
+  endingOccasion: (id: CaseId, client?: DrizzleDb) => z.output<typeof OccasionEnded.schema> | undefined;
+  requireHandler: (caller: Caller) => void;
 }
 
+const rinInternalCaseClose = actionRef("rin.internal.case.close", {
+  description: "Internal handler action to close a case atomically.",
+  input: CaseClosed.schema,
+  output: z.object({ case: CaseId }),
+});
+
 export function installCases(api: PluginApi, dependencies: Cases) {
-  const { journal, serially, checkCaller, makeId, unknownCase, openOccasion, endingOccasion } = dependencies;
+  const { journal, serially, checkCaller, makeId, unknownCase, openOccasion, endingOccasion, requireHandler } = dependencies;
   api.declare(CaseTracked, CaseClosed);
   api.needs({ actions: [timerSleepRequest] });
 
@@ -57,10 +64,18 @@ export function installCases(api: PluginApi, dependencies: Cases) {
   };
   const list = () => (api.db.open ? listOpenCases(api.db.client).filter(open) : []);
 
-  const closing = (data: Closed) => {
+  const closing = (data: Closed, client: DrizzleDb) => {
     const close = { type: CaseClosed, data };
-    const occasion = endingOccasion(data.case);
+    const occasion = endingOccasion(data.case, client);
     return occasion === undefined ? [close] as const : [close, { type: OccasionEnded, data: occasion }] as const;
+  };
+  const closeCaseTx = (tx: ActionDbTransaction, closedData: Closed): void => {
+    const recs = tx.emitAll<Closing>(closing(closedData, tx.client));
+    writeCaseClosed(tx.client, closedData, recs[0]!.at);
+    const ended = recs[1];
+    if (ended !== undefined) {
+      writeOccasionEnded(tx.client, OccasionEnded.schema.parse(ended.data), ended);
+    }
   };
 
   api.action(action(rinCaseTrack, {
@@ -89,18 +104,22 @@ export function installCases(api: PluginApi, dependencies: Cases) {
       ctx.db.transaction((tx) => {
         const item = getCase(tx.client, input.case);
         if (item === undefined) throw unknownCase(input.case);
-        if (item.status === "open") {
-          const closedData = { ...input, by };
-          const recs = tx.emitAll<Closing>(closing(closedData));
-          writeCaseClosed(tx.client, closedData, recs[0]!.at);
-          const ended = recs[1];
-          if (ended !== undefined) {
-            writeOccasionEnded(tx.client, OccasionEnded.schema.parse(ended.data), ended);
-          }
-        }
+        if (item.status === "open") closeCaseTx(tx, { ...input, by });
       });
       return { case: input.case };
     }),
+  }));
+  api.action(action(rinInternalCaseClose, {
+    recovery: "repeat",
+    effect: "record",
+    world: "niwa",
+    run: (input, ctx) => {
+      requireHandler(ctx.caller);
+      ctx.db.transaction((tx) => {
+        if (getCase(tx.client, input.case)?.status === "open") closeCaseTx(tx, input);
+      });
+      return { case: input.case };
+    },
   }));
   api.action(action(rinCaseList, {
     recovery: "repeat",
@@ -117,7 +136,7 @@ export function installCases(api: PluginApi, dependencies: Cases) {
   const closeFrom = async (item: CaseRow, record: StoredRecord, step: Step): Promise<void> => {
     if (closed(item.case)) return;
     const data: Closed = { case: item.case, by: moduleAuthor, signalRecord: String(record.id) };
-    await step.emitAll<Closing>(closing(data), { key: `close-${item.case}` });
+    await step(rinInternalCaseClose, data, { key: `close-${item.case}` });
   };
   const closeMatches = (step: Step, row: StoredRecord, matches: readonly CaseRow[]): Promise<void> => serially(async () => {
     for (const item of matches) {

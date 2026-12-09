@@ -15,15 +15,16 @@ import {
 } from "../src/attention.ts";
 import {
   RIN_MIGRATIONS,
-  applyCommittedRecord,
   findOpenOccasionByKey,
   findPendingAbout,
   getAttentionItem,
   getOccasion,
   hasPresentedAbout,
   listBriefingText,
+  upsertPresenceAttached,
   writeAttentionBrought,
   writeAttentionDismissed,
+  writeAttentionDropped,
   writeAttentionHeld,
   writeAttentionSending,
   writeOccasionEnded,
@@ -173,13 +174,7 @@ describe("occasions", () => {
       writeOccasionOpened(db.client, { notice: "n-1", occasion: occ, key: "ci:pr-101", kind: "ci", text: "red" }, { at: 1000, seq: 1 });
       writeAttentionSending(db.client, { item, subject: ci, text: "PR 101 is red" }, { at: 2000, seq: 2 });
       writeOccasionEnded(db.client, { notice: "n-2", occasion: occ, key: "ci:pr-101" }, { at: 3000, seq: 3 });
-      applyCommittedRecord(db.client, {
-        id: "rec-4" as never,
-        type: "rin.attention.dropped" as never,
-        data: { item, occasion: occ },
-        at: 4000 as never,
-        seq: 4 as never,
-      });
+      writeAttentionDropped(db.client, item);
       expect(getAttentionItem(db.client, item)?.status).toBe("dropped");
     } finally {
       db.close();
@@ -264,23 +259,11 @@ describe("the briefing", () => {
     const db = openTestDb();
     try {
       writeAttentionHeld(db.client, { item, subject: ci, text: "PR 101 is red", until: "contact", why: "next-contact" }, { at: 1000, seq: 1 });
-      applyCommittedRecord(db.client, {
-        id: "rec-2" as never,
-        type: "agent.attached" as never,
-        data: { agent: "rin", session: "claude s1", cwd: "/w" },
-        at: 2000 as never,
-        seq: 2 as never,
-      });
+      upsertPresenceAttached(db.client, { agent: "rin", session: "claude s1", cwd: "/w" }, 2);
       writeAttentionBrought(db.client, { items: [item], contact: { kind: "attach", session: "claude s1" } }, 3);
       expect(listBriefingText(db.client)).toBe("- PR 101 is red");
 
-      applyCommittedRecord(db.client, {
-        id: "rec-4" as never,
-        type: "agent.attached" as never,
-        data: { agent: "rin", session: "claude s2", cwd: "/w" },
-        at: 4000 as never,
-        seq: 4 as never,
-      });
+      upsertPresenceAttached(db.client, { agent: "rin", session: "claude s2", cwd: "/w" }, 4);
       expect(listBriefingText(db.client)).toBe("");
     } finally {
       db.close();

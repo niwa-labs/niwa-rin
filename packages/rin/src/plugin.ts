@@ -22,12 +22,12 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CORE_TYPES, OptionIdSchema, RecordRefused, action, actionName, agent as agentAddress, currentInvocation, owner, recordId } from "@niwa-labs/core";
+import { CORE_TYPES, OptionIdSchema, RecordRefused, action, actionName, actionRef, agent as agentAddress, currentInvocation, owner, record, recordId } from "@niwa-labs/core";
 import type { Address, Caller, JournalReader, Outcome, RecordType, Step, StoredRecord } from "@niwa-labs/core";
 import { AGENT, COCKPIT_MODULE, plugin, trigger } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginApi } from "@niwa-labs/plugin";
-import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentTurnDelivered, AgentTurnFailed, AgentTurnQueued, AgentTurnReplied, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
-import type { TurnAuthor } from "@niwa-labs/agent/records";
+import { z } from "zod";
+import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentDetached, AgentTurnDelivered, AgentTurnFailed, AgentTurnQueued, AgentTurnReplied, TurnAuthor, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
 import { CommitmentCancelled, CommitmentMade } from "@niwa-labs/commitments/records";
 import { DecisionMade, DecisionRevoked } from "@niwa-labs/delegate/records";
 import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/memory/records";
@@ -53,9 +53,9 @@ import { DEFAULT_RULE_AFTER, charterText, correctionView, ruleView } from "./cha
 import type { Correction } from "./charter.ts";
 import { RIN_AGENT, rinDefinition } from "./character.ts";
 import type { Core } from "./character.ts";
+import { sessionNameOf } from "./presence.ts";
 import {
   RIN_MIGRATIONS,
-  applyCommittedRecord,
   countSaidInWindow,
   findDueCorrections,
   findLearnedRule,
@@ -71,6 +71,8 @@ import {
   hasPresentedAbout,
   hasQueuedTurnForRin,
   heldItemCount,
+  insertOwnerConversationMessage,
+  insertRinConversationReply,
   listAttentionItems,
   listBriefingText,
   listBroughtItemsDetail,
@@ -84,22 +86,35 @@ import {
   listRules,
   listSelfHistory,
   listWorkingNow,
-  needsCommitSync,
+  markCorrectionsAsked,
+  markPresenceActivity,
+  markPresenceClosed,
   openOccasionCount,
   ruledRuleCount,
   updateCharterRuleStatus,
+  updateConversationDelivery,
+  upsertInboxTurn,
+  upsertPresenceAttached,
+  writeAttentionBrought,
   writeAttentionDecision,
   writeAttentionDismissed,
+  writeAttentionDropped,
   writeAttentionHeld,
+  writeAttentionSaid,
   writeAttentionSending,
+  writeAttentionUnsure,
   writeCharterLearned,
   writeCharterProposed,
   writeCorrection,
+  writeOccasionClaimed,
   writeOccasionEnded,
   writeOccasionIgnored,
+  writeOccasionNotified,
   writeOccasionOpened,
   writeOccasionRepeated,
+  writeSelfEditClaimed,
   writeSelfEditProposed,
+  writeSelfEditSettled,
 } from "./db.ts";
 import {
   AttentionBrought,
@@ -122,6 +137,7 @@ import {
   OccasionEnded,
   OccasionIgnored,
   OccasionNotified,
+  OccasionId,
   OccasionOpened,
   OccasionRepeated,
   RIN_TYPES,
@@ -147,7 +163,7 @@ import {
   rinSelfHistory,
   rinSelfInstall,
 } from "./records.ts";
-import type { Contact, NoteChange, OccasionId, Subject, Topic } from "./records.ts";
+import type { Contact, NoteChange, Subject, Topic } from "./records.ts";
 
 /** What the Rin plugin is made with. */
 export interface RinOptions {
@@ -283,16 +299,255 @@ export function rinPlugin(options: RinOptions): Plugin {
     // Her page in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "rin", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
 
-    api.onCommit((records) => {
-      if (!api.db.open) return;
-      const relevant = records.filter(needsCommitSync);
-      if (relevant.length === 0) return;
+    const journal = (): JournalReader | undefined => api.journal?.();
+
+    const requireHandler = (caller: Caller): void => {
+      if (caller.kind !== "handler") throw new RinRefusal("not-rin", "only Rin handlers perform internal transitions");
+    };
+
+    const rinInternalNotice = actionRef("rin.internal.notice", {
+      description: "Internal handler action to write a notice atomically.",
+      input: z.object({
+        key: z.string(),
+        kind: z.string(),
+        text: z.string(),
+        ends: z.boolean().optional(),
+        from: TurnAuthor,
+        seed: z.string(),
+      }),
+      output: z.object({
+        occasion: OccasionId.optional(),
+        status: z.enum(["opened", "repeated", "ended", "none"]),
+      }),
+    });
+
+    const rinInternalOccasion = actionRef("rin.internal.occasion", {
+      description: "Internal handler action to claim or finalize an occasion notification.",
+      input: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("claimed"), data: OccasionClaimed.schema }),
+        z.object({ kind: z.literal("notified"), data: OccasionNotified.schema }),
+      ]),
+      output: z.object({ refused: z.object({ code: z.string(), reason: z.string() }).optional() }),
+    });
+
+    const rinInternalAttention = actionRef("rin.internal.attention", {
+      description: "Internal handler action to update attention delivery state atomically.",
+      input: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("sending"), data: AttentionSending.schema }),
+        z.object({ kind: z.literal("held"), data: AttentionHeld.schema }),
+        z.object({ kind: z.literal("said"), data: AttentionSaid.schema }),
+        z.object({ kind: z.literal("unsure"), data: AttentionUnsure.schema }),
+        z.object({ kind: z.literal("dropped"), data: AttentionDropped.schema }),
+        z.object({ kind: z.literal("brought"), data: AttentionBrought.schema }),
+      ]),
+      output: z.void(),
+    });
+
+    const rinInternalCorrect = actionRef("rin.internal.correct", {
+      description: "Internal handler action to record a correction atomically.",
+      input: Corrected.schema,
+      output: z.void(),
+    });
+
+    const rinInternalCharter = actionRef("rin.internal.charter", {
+      description: "Internal handler action to update charter state atomically.",
+      input: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("due"), data: CharterDue.schema }),
+        z.object({ kind: z.literal("ruled"), data: CharterRuled.schema }),
+        z.object({ kind: z.literal("declined"), data: CharterDeclined.schema }),
+      ]),
+      output: z.object({ refused: z.object({ code: z.string(), reason: z.string() }).optional() }),
+    });
+
+    const rinInternalSelf = actionRef("rin.internal.self", {
+      description: "Internal handler action to update self-edit state atomically.",
+      input: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("claimed"), data: SelfEditClaimed.schema }),
+        z.object({ kind: z.literal("settled"), data: SelfEditSettled.schema }),
+      ]),
+      output: z.void(),
+    });
+
+    api.action(
+      action(rinInternalOccasion, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          requireHandler(ctx.caller);
+          return ctx.db.transaction((tx) => {
+            try {
+              if (input.kind === "claimed") {
+                tx.emit(OccasionClaimed, input.data);
+                writeOccasionClaimed(tx.client, input.data.occasion, input.data.text);
+              } else {
+                tx.emit(OccasionNotified, input.data);
+                writeOccasionNotified(tx.client, input.data.occasion);
+              }
+              return {};
+            } catch (error) {
+              if (error instanceof RecordRefused) return { refused: { code: error.code, reason: error.reason } };
+              throw error;
+            }
+          });
+        },
+      }),
+    );
+
+    api.action(
+      action(rinInternalAttention, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          requireHandler(ctx.caller);
+          ctx.db.transaction((tx) => {
+            switch (input.kind) {
+              case "sending":
+                writeAttentionSending(tx.client, input.data, tx.emit(AttentionSending, input.data));
+                break;
+              case "held":
+                writeAttentionHeld(tx.client, input.data, tx.emit(AttentionHeld, input.data));
+                break;
+              case "said":
+                writeAttentionSaid(tx.client, input.data, tx.emit(AttentionSaid, input.data));
+                break;
+              case "unsure":
+                writeAttentionUnsure(tx.client, input.data, tx.emit(AttentionUnsure, input.data));
+                break;
+              case "dropped":
+                tx.emit(AttentionDropped, input.data);
+                writeAttentionDropped(tx.client, input.data.item);
+                break;
+              case "brought":
+                writeAttentionBrought(tx.client, input.data, tx.emit(AttentionBrought, input.data).seq);
+                break;
+            }
+          });
+        },
+      }),
+    );
+
+    api.action(
+      action(rinInternalCorrect, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          requireHandler(ctx.caller);
+          ctx.db.transaction((tx) => {
+            const rec = tx.emit(Corrected, input);
+            writeCorrection(tx.client, input, { recordId: String(rec.id), at: rec.at, seq: rec.seq });
+          });
+        },
+      }),
+    );
+
+    api.action(
+      action(rinInternalCharter, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          requireHandler(ctx.caller);
+          return ctx.db.transaction((tx) => {
+            try {
+              if (input.kind === "due") {
+                tx.emit(CharterDue, input.data);
+                markCorrectionsAsked(tx.client, input.data.about, input.data.corrections);
+              } else if (input.kind === "ruled") {
+                tx.emit(CharterRuled, input.data);
+                updateCharterRuleStatus(tx.client, input.data.rule, "ruled");
+              } else {
+                tx.emit(CharterDeclined, input.data);
+                updateCharterRuleStatus(tx.client, input.data.rule, "declined");
+              }
+              return {};
+            } catch (error) {
+              if (error instanceof RecordRefused) return { refused: { code: error.code, reason: error.reason } };
+              throw error;
+            }
+          });
+        },
+      }),
+    );
+
+    api.action(
+      action(rinInternalSelf, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          requireHandler(ctx.caller);
+          ctx.db.transaction((tx) => {
+            if (input.kind === "claimed") {
+              tx.emit(SelfEditClaimed, input.data);
+              writeSelfEditClaimed(tx.client, input.data.edit);
+            } else {
+              tx.emit(SelfEditSettled, input.data);
+              writeSelfEditSettled(tx.client, input.data.edit, input.data.outcome, input.data.detail);
+            }
+          });
+        },
+      }),
+    );
+
+    // Durable external event projections.
+    api.on(AgentTurnQueued, { id: "inbox-turn", filter: { agent: RIN_AGENT } }, async (data, _step, stored) => {
       api.db.transaction((tx) => {
-        for (const record of relevant) applyCommittedRecord(tx.client, record);
+        upsertInboxTurn(tx.client, data, stored);
       });
     });
 
-    const journal = (): JournalReader | undefined => api.journal?.();
+    api.on(AgentDetached, { id: "presence-detached" }, async (data) => {
+      api.db.transaction((tx) => {
+        markPresenceClosed(tx.client, data.session);
+      });
+    });
+
+    for (const [typeName, apply] of [
+      ["history.session.paused", (client: DrizzleDb, data: unknown) => markPresenceActivity(client, (data as { session?: unknown } | undefined)?.session, true)],
+      [
+        "history.session.ended",
+        (client: DrizzleDb, data: unknown) => {
+          const name = sessionNameOf((data as { session?: unknown } | undefined)?.session);
+          if (name !== undefined) markPresenceClosed(client, name);
+        },
+      ],
+      ["history.session.seen", (client: DrizzleDb, data: unknown) => markPresenceActivity(client, (data as { session?: unknown } | undefined)?.session, false)],
+      ["session.progress", (client: DrizzleDb, data: unknown) => markPresenceActivity(client, (data as { session?: unknown } | undefined)?.session, false)],
+    ] as const) {
+      const recType = api.recordType(typeName) ?? record(typeName, z.unknown());
+      api.on(recType, { id: `presence-${typeName}` }, async (data) => {
+        api.db.transaction((tx) => {
+          apply(tx.client, data);
+        });
+      });
+    }
+
+    api.on(MessageSent, { id: "conversation-sent", filter: ToRin, requires: [MessageSent] }, async (data, _step, stored) => {
+      api.db.transaction((tx) => {
+        insertOwnerConversationMessage(tx.client, data, stored);
+      });
+    });
+
+    api.on(AgentTurnDelivered, { id: "conversation-delivered", filter: { agent: RIN_AGENT } }, async (data) => {
+      api.db.transaction((tx) => {
+        updateConversationDelivery(tx.client, data.turn, data.agent, "delivered");
+      });
+    });
+
+    api.on(AgentTurnFailed, { id: "conversation-failed", filter: { agent: RIN_AGENT } }, async (data) => {
+      api.db.transaction((tx) => {
+        updateConversationDelivery(tx.client, data.turn, data.agent, data.status);
+      });
+    });
+
+    api.on(AgentTurnReplied, { id: "conversation-replied", filter: { agent: RIN_AGENT } }, async (data, _step, stored) => {
+      api.db.transaction((tx) => {
+        insertRinConversationReply(tx.client, data, { id: String(stored.id), at: stored.at, seq: stored.seq });
+      });
+    });
 
     const charterGuidance = (): string => {
       const confirmed = charterText(listRules(api.db.client, ["ruled"]).map(ruleView));
@@ -379,7 +634,6 @@ export function rinPlugin(options: RinOptions): Plugin {
     ): {
       result: { occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" };
       write?: (emit: <R>(type: RecordType<R>, data: R, key: string) => StoredRecord, target: DrizzleDb) => void;
-      emitStep?: (emit: <R>(type: RecordType<R>, data: R, key: string) => Promise<StoredRecord>) => Promise<StoredRecord>;
     } => {
       const existing = findNotice(client, seed);
       if (existing !== undefined) {
@@ -393,7 +647,6 @@ export function rinPlugin(options: RinOptions): Plugin {
           return {
             result: { status: "none" },
             write: (emit, target) => writeOccasionIgnored(target, ignored, emit(OccasionIgnored, ignored, "ignore")),
-            emitStep: (emit) => emit(OccasionIgnored, ignored, "ignore"),
           };
         }
         const ended = { ...data, occasion: openOccasion.occasion };
@@ -401,7 +654,6 @@ export function rinPlugin(options: RinOptions): Plugin {
         return {
           result: { occasion: openOccasion.occasion, status: "ended" },
           write: (emit, target) => writeOccasionEnded(target, ended, emit(OccasionEnded, ended, key)),
-          emitStep: (emit) => emit(OccasionEnded, ended, key),
         };
       }
       if (openOccasion !== undefined) {
@@ -410,7 +662,6 @@ export function rinPlugin(options: RinOptions): Plugin {
         return {
           result: { occasion: openOccasion.occasion, status: "repeated" },
           write: (emit, target) => writeOccasionRepeated(target, repeated, emit(OccasionRepeated, repeated, key)),
-          emitStep: (emit) => emit(OccasionRepeated, repeated, key),
         };
       }
       const occasion = idOf("occ", seed);
@@ -419,20 +670,32 @@ export function rinPlugin(options: RinOptions): Plugin {
       return {
         result: { occasion, status: "opened" },
         write: (emit, target) => writeOccasionOpened(target, opened, emit(OccasionOpened, opened, key)),
-        emitStep: (emit) => emit(OccasionOpened, opened, key),
       };
     };
 
-    const notice = async (
-      emit: <T>(type: RecordType<T>, data: T, key: string) => Promise<StoredRecord>,
+    api.action(
+      action(rinInternalNotice, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          requireHandler(ctx.caller);
+          return ctx.db.transaction((tx) => {
+            const planned = planNotice(tx.client, input, input.from, input.seed);
+            planned.write?.((type, data) => tx.emit(type, data), tx.client);
+            return planned.result;
+          });
+        },
+      }),
+    );
+
+    const notice = (
+      step: Step,
       input: { key: string; kind: string; text: string; ends?: boolean },
       from: TurnAuthor,
       seed: string,
-    ): Promise<{ occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" }> => {
-      const planned = planNotice(api.db.client, input, from, seed);
-      if (planned.emitStep !== undefined) await planned.emitStep(emit);
-      return planned.result;
-    };
+    ): Promise<{ occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" }> =>
+      step(rinInternalNotice, { ...input, from, seed }, { key: idOf("notice", seed) });
 
     api.action(
       action(rinNotice, {
@@ -456,6 +719,7 @@ export function rinPlugin(options: RinOptions): Plugin {
     const cases = installCases(api, {
       journal,
       serially,
+      requireHandler,
       checkCaller: (caller) => {
         if (whoIs(caller) === "other") throw new RinRefusal("not-rin", "only Rin and the owner can manage her tracked cases");
         return authorOf(caller);
@@ -463,15 +727,15 @@ export function rinPlugin(options: RinOptions): Plugin {
       makeId: (seed) => idOf("case", seed),
       unknownCase: (id) => new RinRefusal("unknown", `there is no tracked case ${id}`),
       openOccasion: async (step, item) => {
-        await notice((type, data, key) => step.emit(type, data, { key }), {
+        await notice(step, {
           key: caseKey(item.case),
           kind: "case",
           text: `Tracked case ${item.case} reached its deadline: ${item.subject}\nExpected: ${item.expected}`,
         }, { kind: "niwa", by: "rin.case" }, `due-${item.case}`);
       },
-      endingOccasion: (id) => {
+      endingOccasion: (id, client) => {
         const key = caseKey(id);
-        const found = findOpenOccasionByKey(api.db.client, key);
+        const found = findOpenOccasionByKey(client ?? api.db.client, key);
         return found === undefined ? undefined : { key, occasion: found.occasion, notice: `closed-${id}`, from: { kind: "niwa", by: "rin.case" } };
       },
     });
@@ -495,26 +759,25 @@ export function rinPlugin(options: RinOptions): Plugin {
         "",
         `Decide with rin.attend on { kind: "occasion", occasion: "${data.occasion}" }.`,
       ].join("\n");
-      try {
-        await step.emit(OccasionClaimed, { ...occurrence, text }, { key: "claim" });
-      } catch (error) {
-        if (error instanceof RecordRefused && (error.code === "occasion-changed" || error.code === "occasion-already-claimed")) return;
-        throw error;
+      const claimed = await step(rinInternalOccasion, { kind: "claimed", data: { ...occurrence, text } }, { key: "claim" });
+      if (claimed.refused !== undefined) {
+        if (claimed.refused.code === "occasion-changed" || claimed.refused.code === "occasion-already-claimed") return;
+        throw new Error(claimed.refused.reason);
       }
       await step(agentNotify, { agent: RIN_AGENT, text }, { key: "notify" });
-      await step.emit(OccasionNotified, occurrence, { key: "notified" });
+      await step(rinInternalOccasion, { kind: "notified", data: occurrence }, { key: "notified" });
     });
 
     // An agent she leads that cannot be reached is an occasion; it ends when a turn reaches it again.
     api.on(AgentTurnFailed, { id: "stuck-agent" }, async (data, step, stored) => {
       if (data.agent === RIN_AGENT) return;
       const text = `A turn did not reach agent ${data.agent} (${data.status}): ${firstLine(data.reason)}`;
-      await notice((type, value, key) => step.emit(type, value, { key }), { key: `agent:${data.agent}:unreachable`, kind: "agent", text }, { kind: "niwa", by: "agents" }, String(stored.id));
+      await notice(step, { key: `agent:${data.agent}:unreachable`, kind: "agent", text }, { kind: "niwa", by: "agents" }, String(stored.id));
     });
     api.on(AgentTurnDelivered, { id: "agent-reachable" }, async (data, step, stored) => {
       if (data.agent === RIN_AGENT) return;
       const text = `A turn reached agent ${data.agent} again.`;
-      await notice((type, value, key) => step.emit(type, value, { key }), { key: `agent:${data.agent}:unreachable`, kind: "agent", text, ends: true }, { kind: "niwa", by: "agents" }, String(stored.id));
+      await notice(step, { key: `agent:${data.agent}:unreachable`, kind: "agent", text, ends: true }, { kind: "niwa", by: "agents" }, String(stored.id));
     });
 
     // A workflow run she started that finished is an occasion: she learns its outcome without asking. Who started it
@@ -527,7 +790,7 @@ export function rinPlugin(options: RinOptions): Plugin {
       const label = asked.data.label ?? asked.data.file;
       const how = data.outcome.status === "failed" ? `failed: ${firstLine(data.outcome.error.message)}` : data.outcome.status;
       const text = `The workflow run ${data.run}${label === "" ? "" : ` (${label})`} you started ended: ${how}.`;
-      await notice((type, value, key) => step.emit(type, value, { key }), { key: `run:${data.run}`, kind: "workflow", text }, { kind: "niwa", by: "workflow" }, String(stored.id));
+      await notice(step, { key: `run:${data.run}`, kind: "workflow", text }, { kind: "niwa", by: "workflow" }, String(stored.id));
     });
 
     // ---- her decisions --------------------------------------------------------------------------------------
@@ -607,35 +870,35 @@ export function rinPlugin(options: RinOptions): Plugin {
         const started = invocation !== undefined && journal()?.find({ type: CORE_TYPES.stepIntent, field: "invocation", equals: invocation })
           .some((row) => (row.data as { key?: string }).key === "say");
         if (!started) {
-          await step.emit(AttentionDropped, { item: data.item, occasion: data.subject.occasion }, { key: "closed-case" });
+          await step(rinInternalAttention, { kind: "dropped", data: { item: data.item, occasion: data.subject.occasion } }, { key: "closed-case" });
           return;
         }
       }
       if (say === undefined) {
-        await step.emit(AttentionHeld, { ...data, until: "contact", why: "undelivered" }, { key: "hold" });
+        await step(rinInternalAttention, { kind: "held", data: { ...data, until: "contact", why: "undelivered" } }, { key: "hold" });
         return;
       }
       const sent = await step.outcome<{ text: string }, unknown>(say, { text: data.text }, { key: "say" });
       const rule = data.rule === undefined ? {} : { rule: data.rule };
       if (sent.status === "completed") {
-        await step.emit(AttentionSaid, { item: data.item, subject: data.subject, text: data.text, channel: String(say), ...rule });
+        await step(rinInternalAttention, { kind: "said", data: { item: data.item, subject: data.subject, text: data.text, channel: String(say), ...rule } });
         return;
       }
       // Only what surely did not go waits for the next contact; what may have gone is not sent again.
       const nothingSent = sent.status === "denied" || (sent.status === "failed" && !sent.effectPossible);
       const why = sent.status === "failed" ? sent.error : sent.status === "denied" || sent.status === "cancelled" ? sent.reason : "the outcome is not known";
       if (!nothingSent) {
-        await step.emit(AttentionUnsure, { item: data.item, subject: data.subject, text: data.text, why, ...rule });
+        await step(rinInternalAttention, { kind: "unsure", data: { item: data.item, subject: data.subject, text: data.text, why, ...rule } });
         await step(agentNotify, { agent: RIN_AGENT, text: `What you meant to tell the owner now may or may not have reached him (${firstLine(why)}); it is not sent again, and does not wait: ask him if it matters: ${firstLine(data.text)}` });
         return;
       }
       const occasion = data.subject.kind === "occasion" ? getOccasion(api.db.client, data.subject.occasion) : undefined;
       if (occasion !== undefined && occasion.status !== "open") {
         // Its occasion ended meanwhile: there is nothing left to tell him.
-        await step.emit(AttentionDropped, { item: data.item, occasion: occasion.occasion });
+        await step(rinInternalAttention, { kind: "dropped", data: { item: data.item, occasion: occasion.occasion } });
         return;
       }
-      await step.emit(AttentionHeld, { item: data.item, subject: data.subject, text: data.text, until: "contact", why: "undelivered", ...rule });
+      await step(rinInternalAttention, { kind: "held", data: { item: data.item, subject: data.subject, text: data.text, until: "contact", why: "undelivered", ...rule } });
       await step(agentNotify, { agent: RIN_AGENT, text: `What you meant to tell the owner now did not reach him (${firstLine(why)}); it waits for his next contact: ${firstLine(data.text)}` });
     });
 
@@ -651,9 +914,9 @@ export function rinPlugin(options: RinOptions): Plugin {
           const rule = item.rule === undefined ? {} : { rule: item.rule };
           if (route.kind === "say") {
             said.push(stored.at);
-            await step.emit(AttentionSending, { item: item.item, subject: item.subject, text: item.text, ...rule }, { key: `send-${item.item}` });
+            await step(rinInternalAttention, { kind: "sending", data: { item: item.item, subject: item.subject, text: item.text, ...rule } }, { key: `send-${item.item}` });
           } else {
-            await step.emit(AttentionHeld, { item: item.item, subject: item.subject, text: item.text, until: "contact", why: route.kind === "hold" ? route.why : "ceiling", ...rule }, { key: `hold-${item.item}` });
+            await step(rinInternalAttention, { kind: "held", data: { item: item.item, subject: item.subject, text: item.text, until: "contact", why: route.kind === "hold" ? route.why : "ceiling", ...rule } }, { key: `hold-${item.item}` });
           }
         }
       }),
@@ -672,7 +935,7 @@ export function rinPlugin(options: RinOptions): Plugin {
         const items = listHeldItems(api.db.client, { beforeSeq: before }).filter(
           (item) => item.occasionKey === undefined || cases.hasOpenOccasion(item.occasionKey),
         );
-        if (items.length > 0) await step.emit(AttentionBrought, { items: items.map((item) => item.item), contact });
+        if (items.length > 0) await step(rinInternalAttention, { kind: "brought", data: { items: items.map((item) => item.item), contact } });
       });
 
     for (const source of [OwnerWroteToRin, OwnerWroteInToRin]) {
@@ -695,9 +958,14 @@ export function rinPlugin(options: RinOptions): Plugin {
       await step(agentNotify, { agent: RIN_AGENT, text: ["The owner is in touch now. What you held for him, to bring up as it fits:", ...lines].join("\n") });
     });
 
-    // An attach of his session to her answers with her briefing, which shows what waited: it is brought up.
-    api.on(AgentAttached, { id: "attached", filter: { agent: RIN_AGENT } }, async (data, step, stored) => {
-      await bring(step, { kind: "attach", session: data.session }, stored.seq);
+    // An attach updates owner presence and, when attached to Rin, brings up what waited.
+    api.on(AgentAttached, { id: "attached" }, async (data, step, stored) => {
+      api.db.transaction((tx) => {
+        upsertPresenceAttached(tx.client, data, stored.seq);
+      });
+      if (data.agent === RIN_AGENT) {
+        await bring(step, { kind: "attach", session: data.session }, stored.seq);
+      }
     });
 
     // ---- reading --------------------------------------------------------------------------------------------
@@ -900,7 +1168,7 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     /** Write a correction the owner acted out, from the record of what he did. */
     const actedOut = (step: Step, stored: StoredRecord, about: Topic, what: string, note?: NoteChange) =>
-      step.emit(Corrected, { correction: idOf("cor", String(stored.id)), about, what, by: { kind: "niwa", by: "rin" }, source: String(stored.id), ...(note === undefined ? {} : { note }) });
+      step(rinInternalCorrect, { correction: idOf("cor", String(stored.id)), about, what, by: { kind: "niwa", by: "rin" }, source: String(stored.id), ...(note === undefined ? {} : { note }) });
 
     /** Did Rin write this note of her memory? */
     const herNote = (memory: string, note: string) =>
@@ -995,10 +1263,9 @@ export function rinPlugin(options: RinOptions): Plugin {
     api.on(Corrected, { id: "consolidate", concurrency: { by: (data) => data.about } }, async (data, step) => {
       const due = findDueCorrections(api.db.client, data.about, ruleAfter);
       if (due === undefined) return;
-      try {
-        await step.emit(CharterDue, { about: data.about, corrections: due, ...(charterMode === "auto" ? { mode: charterMode } : {}) });
-      } catch (error) {
-        if (!(error instanceof RecordRefused) || error.code !== "corrections-changed") throw error;
+      const outcome = await step(rinInternalCharter, { kind: "due", data: { about: data.about, corrections: due, ...(charterMode === "auto" ? { mode: charterMode } : {}) } });
+      if (outcome.refused !== undefined && outcome.refused.code !== "corrections-changed") {
+        throw new Error(outcome.refused.reason);
       }
     });
 
@@ -1098,12 +1365,13 @@ export function rinPlugin(options: RinOptions): Plugin {
     // A rule she proposed is put to the owner, and only his yes makes it part of the charter. She is told either way.
     api.on(CharterProposed, { id: "confirm-rule", filter: { "by.kind": "agent" }, concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
       const verdict = await askOwner(step, ruleQuestion(data.text, data.about), "ask");
-      try {
-        if (verdict === "confirmed") await step.emit(CharterRuled, { rule: data.rule, about: data.about, by: owner }, { key: "ruled" });
-        else await step.emit(CharterDeclined, { rule: data.rule, about: data.about, why: verdict }, { key: "declined" });
-      } catch (error) {
-        if (error instanceof RecordRefused && error.code === "rule-closed") return;
-        throw error;
+      const outcome =
+        verdict === "confirmed"
+          ? await step(rinInternalCharter, { kind: "ruled", data: { rule: data.rule, about: data.about, by: owner } }, { key: "ruled" })
+          : await step(rinInternalCharter, { kind: "declined", data: { rule: data.rule, about: data.about, why: verdict } }, { key: "declined" });
+      if (outcome.refused !== undefined) {
+        if (outcome.refused.code === "rule-closed") return;
+        throw new Error(outcome.refused.reason);
       }
       const told: Record<Verdict, string> = {
         confirmed: `The owner confirmed a rule of your charter, ${data.rule}: ${data.text}`,
@@ -1158,7 +1426,7 @@ export function rinPlugin(options: RinOptions): Plugin {
       const claim = log.find({ type: SelfEditClaimed.name, field: "edit", equals: edit }).find(ownRecord);
       let installed = claim?.actor.kind === "handler" ? recordedInstall(log, claim.actor, { plugin: name, module, hash }) : undefined;
       const settle = async (outcome: Exclude<Verdict, "confirmed"> | "installed" | "failed" | "unknown", detail?: string) => {
-        await step.emit(SelfEditSettled, { edit, plugin: name, outcome, ...(detail === undefined ? {} : { detail }) }, { key: "settled" });
+        await step(rinInternalSelf, { kind: "settled", data: { edit, plugin: name, outcome, ...(detail === undefined ? {} : { detail }) } }, { key: "settled" });
         await tellEdit(step, { name, hash, outcome, detail });
       };
       if (installed === undefined) {
@@ -1168,7 +1436,7 @@ export function rinPlugin(options: RinOptions): Plugin {
           const verdict = await askOwner(step, confirmQuestion("rin.self-edit.confirm", title), "ask");
           if (verdict !== "confirmed") return settle(verdict);
         }
-        await step.emit(SelfEditClaimed, { edit, plugin: name, hash }, { key: "claim" });
+        await step(rinInternalSelf, { kind: "claimed", data: { edit, plugin: name, hash } }, { key: "claim" });
         installed = await step.outcome(pluginInstall, { plugin: name, module, hash }, { key: "install" });
       }
       switch (installed.status) {
@@ -1193,7 +1461,12 @@ export function rinPlugin(options: RinOptions): Plugin {
       world: "niwa",
       run: async (_input, ctx) => {
         if (whoIs(ctx.caller) !== "owner") throw new RinRefusal("not-owner", "Only the owner can read the self-edit history");
-        return listSelfHistory(api.db.client, selfEdit);
+        const log = journal();
+        const pluginEvents = log === undefined ? [] : [
+          ...log.find({ type: CORE_TYPES.pluginInstalled }),
+          ...log.find({ type: CORE_TYPES.pluginUninstalled }),
+        ].sort((a, b) => a.seq - b.seq);
+        return listSelfHistory(api.db.client, selfEdit, pluginEvents);
       },
     }));
 

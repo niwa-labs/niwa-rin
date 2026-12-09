@@ -6,47 +6,18 @@
 import { and, asc, count, desc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-import { CORE_TYPES } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
 import type { DrizzleDb, PluginMigration } from "@niwa-labs/plugin";
-import { AgentTurnDelivered, AgentTurnFailed, AgentTurnQueued, AgentTurnReplied } from "@niwa-labs/agent/records";
 import type { TurnAuthor } from "@niwa-labs/agent/records";
-import { Message as MessageEnvelope, MessageSent, contentText } from "@niwa-labs/messages/records";
+import { contentText } from "@niwa-labs/messages/records";
+import type { Message } from "@niwa-labs/messages/records";
 
-import { CaseClosed, CaseTracked } from "./case-records.ts";
 import type { CaseId, CaseSignal } from "./case-records.ts";
 import { CHARTER_RULE_TRANSITIONS, COMMUNICATION_TEXT } from "./charter.ts";
 import type { Correction, Rule } from "./charter.ts";
-import { PRESENCE_TYPES, sessionNameOf } from "./presence.ts";
+import { sessionNameOf } from "./presence.ts";
 import type { Working } from "./presence.ts";
-import {
-  AttentionBrought,
-  AttentionDecided,
-  AttentionDismissed,
-  AttentionDropped,
-  AttentionHeld,
-  AttentionSaid,
-  AttentionSending,
-  AttentionUnsure,
-  CharterDeclined,
-  CharterDue,
-  CharterLearned,
-  CharterProposed,
-  CharterRetired,
-  CharterRuled,
-  Corrected,
-  OccasionClaimed,
-  OccasionEnded,
-  OccasionIgnored,
-  OccasionNotified,
-  OccasionOpened,
-  OccasionRepeated,
-  SelfEditClaimed,
-  SelfEditProposed,
-  SelfEditSettled,
-  pluginInstall,
-  rinSelfHistory,
-} from "./records.ts";
+import { pluginInstall, rinSelfHistory } from "./records.ts";
 import type {
   AttentionItem,
   Contact,
@@ -252,13 +223,6 @@ export const rinSelfEdits = sqliteTable(
   ],
 );
 
-export const rinSelfInstalled = sqliteTable("rin_self_installed", {
-  plugin: text("plugin").primaryKey(),
-  hash: text("hash").notNull(),
-  version: text("version").notNull(),
-  seq: integer("seq").notNull(),
-});
-
 export const rinPresence = sqliteTable(
   "rin_presence",
   {
@@ -442,13 +406,6 @@ CREATE TABLE IF NOT EXISTS rin_self_edits (
 );
 CREATE INDEX IF NOT EXISTS rin_self_edits_seq_idx ON rin_self_edits (seq);
 CREATE INDEX IF NOT EXISTS rin_self_edits_plugin_hash_idx ON rin_self_edits (plugin, hash);
-
-CREATE TABLE IF NOT EXISTS rin_self_installed (
-  plugin  TEXT    PRIMARY KEY,
-  hash    TEXT    NOT NULL,
-  version TEXT    NOT NULL,
-  seq     INTEGER NOT NULL
-);
 
 CREATE TABLE IF NOT EXISTS rin_presence (
   session      TEXT    PRIMARY KEY,
@@ -933,383 +890,259 @@ export function writeSelfEditProposed(
     .run();
 }
 
-// ---- targeted handler & external commit handling ------------------------------------------------------------
-
-const EXTERNAL_RECORD_TYPES = new Set<string>([
-  AgentTurnQueued.name,
-  ...PRESENCE_TYPES,
-  MessageSent.name,
-  AgentTurnDelivered.name,
-  AgentTurnFailed.name,
-  AgentTurnReplied.name,
-  CORE_TYPES.pluginInstalled,
-  CORE_TYPES.pluginUninstalled,
-]);
-
-const HANDLER_RIN_TYPES = new Set<string>([
-  CaseClosed.name,
-  OccasionOpened.name,
-  OccasionRepeated.name,
-  OccasionEnded.name,
-  OccasionIgnored.name,
-  OccasionClaimed.name,
-  OccasionNotified.name,
-  AttentionHeld.name,
-  AttentionSending.name,
-  AttentionUnsure.name,
-  AttentionSaid.name,
-  AttentionBrought.name,
-  AttentionDropped.name,
-  Corrected.name,
-  CharterDue.name,
-  CharterRuled.name,
-  CharterDeclined.name,
-  SelfEditClaimed.name,
-  SelfEditSettled.name,
-]);
-
-/** Fast in-memory check so unrelated host commits never open a SQLite write transaction. */
-export function needsCommitSync(record: StoredRecord): boolean {
-  if (EXTERNAL_RECORD_TYPES.has(record.type)) return true;
-  return record.actor.kind === "handler" && HANDLER_RIN_TYPES.has(record.type);
+export function writeOccasionClaimed(client: DrizzleDb, occasion: OccasionId, text: string): void {
+  client
+    .update(rinOccasions)
+    .set({ notificationState: "claimed", claimedText: text })
+    .where(eq(rinOccasions.occasion, occasion))
+    .run();
 }
 
-/** Apply a single external event or handler-emitted Rin record into Rin's tables idempotently. */
-export function applyCommittedRecord(
+export function writeOccasionNotified(client: DrizzleDb, occasion: OccasionId): void {
+  client
+    .update(rinOccasions)
+    .set({ notificationState: "notified" })
+    .where(eq(rinOccasions.occasion, occasion))
+    .run();
+}
+
+export function writeAttentionUnsure(
   client: DrizzleDb,
-  record: Pick<StoredRecord, "id" | "type" | "data" | "at" | "seq">,
+  data: { item: ItemId; subject: Subject; text: string; rule?: RuleId },
+  meta: { at: number; seq: number },
 ): void {
-  switch (record.type) {
-    case CaseClosed.name:
-      writeCaseClosed(client, CaseClosed.schema.parse(record.data), record.at);
-      return;
-    case OccasionOpened.name:
-      writeOccasionOpened(client, OccasionOpened.schema.parse(record.data), record);
-      return;
-    case OccasionRepeated.name:
-      writeOccasionRepeated(client, OccasionRepeated.schema.parse(record.data), record);
-      return;
-    case OccasionEnded.name:
-      writeOccasionEnded(client, OccasionEnded.schema.parse(record.data), record);
-      return;
-    case OccasionIgnored.name:
-      writeOccasionIgnored(client, OccasionIgnored.schema.parse(record.data), record);
-      return;
-    case OccasionClaimed.name: {
-      const data = OccasionClaimed.schema.parse(record.data);
-      client
-        .update(rinOccasions)
-        .set({ notificationState: "claimed", claimedText: data.text })
-        .where(eq(rinOccasions.occasion, data.occasion))
-        .run();
-      return;
-    }
-    case OccasionNotified.name: {
-      const data = OccasionNotified.schema.parse(record.data);
-      client
-        .update(rinOccasions)
-        .set({ notificationState: "notified" })
-        .where(eq(rinOccasions.occasion, data.occasion))
-        .run();
-      return;
-    }
-    case AttentionHeld.name:
-      writeAttentionHeld(client, AttentionHeld.schema.parse(record.data), record);
-      return;
-    case AttentionSending.name:
-      writeAttentionSending(client, AttentionSending.schema.parse(record.data), record);
-      return;
-    case AttentionUnsure.name: {
-      const data = AttentionUnsure.schema.parse(record.data);
-      const subject = subjectParts(data.subject);
-      const before = client
-        .select({ at: rinAttentionItems.at, seq: rinAttentionItems.seq, createdSeq: rinAttentionItems.createdSeq })
-        .from(rinAttentionItems)
-        .where(eq(rinAttentionItems.item, data.item))
-        .get();
-      upsertAttentionItem(client, {
-        item: data.item,
-        subjectKind: subject.kind,
-        subjectId: subject.id,
-        text: data.text,
-        status: "unsure",
-        presented: true,
-        until: null,
-        why: null,
-        rule: data.rule ?? null,
-        at: before?.at ?? record.at,
-        seq: before?.seq ?? record.seq,
-        createdSeq: before?.createdSeq ?? record.seq,
-      });
-      return;
-    }
-    case AttentionSaid.name: {
-      const data = AttentionSaid.schema.parse(record.data);
-      const subject = subjectParts(data.subject);
-      const before = client
-        .select({
-          status: rinAttentionItems.status,
-          at: rinAttentionItems.at,
-          seq: rinAttentionItems.seq,
-          createdSeq: rinAttentionItems.createdSeq,
-        })
-        .from(rinAttentionItems)
-        .where(eq(rinAttentionItems.item, data.item))
-        .get();
-      if (before?.status !== "sending") {
-        client
-          .insert(rinAttentionSaid)
-          .values({ seq: record.seq, item: data.item, at: record.at })
-          .onConflictDoNothing({ target: rinAttentionSaid.seq })
-          .run();
-      }
-      upsertAttentionItem(client, {
-        item: data.item,
-        subjectKind: subject.kind,
-        subjectId: subject.id,
-        text: data.text,
-        status: "said",
-        presented: true,
-        until: null,
-        why: null,
-        rule: data.rule ?? null,
-        at: before?.at ?? record.at,
-        seq: before?.seq ?? record.seq,
-        createdSeq: before?.createdSeq ?? record.seq,
-      });
-      return;
-    }
-    case AttentionBrought.name:
-      writeAttentionBrought(client, AttentionBrought.schema.parse(record.data), record.seq);
-      return;
-    case AttentionDropped.name: {
-      const data = AttentionDropped.schema.parse(record.data);
-      client
-        .update(rinAttentionItems)
-        .set({ status: "dropped", until: null })
-        .where(and(eq(rinAttentionItems.item, data.item), inArray(rinAttentionItems.status, ["held", "sending"])))
-        .run();
-      return;
-    }
-    case Corrected.name:
-      writeCorrection(client, Corrected.schema.parse(record.data), { recordId: String(record.id), at: record.at, seq: record.seq });
-      return;
-    case CharterDue.name: {
-      const data = CharterDue.schema.parse(record.data);
-      client
-        .update(rinCorrections)
-        .set({ asked: true })
-        .where(and(eq(rinCorrections.about, data.about), inArray(rinCorrections.correction, data.corrections)))
-        .run();
-      return;
-    }
-    case CharterRuled.name:
-      updateCharterRuleStatus(client, CharterRuled.schema.parse(record.data).rule, "ruled");
-      return;
-    case CharterDeclined.name:
-      updateCharterRuleStatus(client, CharterDeclined.schema.parse(record.data).rule, "declined");
-      return;
-    case SelfEditClaimed.name: {
-      const data = SelfEditClaimed.schema.parse(record.data);
-      client.update(rinSelfEdits).set({ status: "installing" }).where(eq(rinSelfEdits.edit, data.edit)).run();
-      return;
-    }
-    case SelfEditSettled.name: {
-      const data = SelfEditSettled.schema.parse(record.data);
-      client
-        .update(rinSelfEdits)
-        .set({ status: data.outcome, ...(data.detail === undefined ? {} : { detail: data.detail }) })
-        .where(eq(rinSelfEdits.edit, data.edit))
-        .run();
-      return;
-    }
-    case AgentTurnQueued.name: {
-      const parsed = AgentTurnQueued.schema.safeParse(record.data);
-      if (!parsed.success || parsed.data.agent !== RIN_AGENT) return;
-      const data = parsed.data;
-      const decided =
-        client
-          .select({ seq: rinAttentionDecisions.seq })
-          .from(rinAttentionDecisions)
-          .where(and(eq(rinAttentionDecisions.subjectKind, "turn"), eq(rinAttentionDecisions.subjectId, data.turn)))
-          .limit(1)
-          .get() !== undefined;
-      client
-        .insert(rinInbox)
-        .values({
-          turn: data.turn,
-          kind: data.kind,
-          authorJson: JSON.stringify(data.author),
-          text: firstLine(data.text, 300),
-          decided,
-          at: record.at,
-          seq: record.seq,
-        })
-        .onConflictDoNothing({ target: rinInbox.turn })
-        .run();
-      return;
-    }
-    case CORE_TYPES.pluginInstalled: {
-      const parsed = pluginInstall.output.safeParse(record.data);
-      if (!parsed.success) return;
-      const data = parsed.data;
-      const matchingProposal = client
-        .select({ edit: rinSelfEdits.edit })
-        .from(rinSelfEdits)
-        .where(and(eq(rinSelfEdits.plugin, data.plugin), eq(rinSelfEdits.hash, data.hash)))
-        .limit(1)
-        .get();
-      if (matchingProposal !== undefined) {
-        client
-          .insert(rinSelfInstalled)
-          .values({ plugin: data.plugin, hash: data.hash, version: data.version, seq: record.seq })
-          .onConflictDoUpdate({
-            target: rinSelfInstalled.plugin,
-            set: { hash: data.hash, version: data.version },
-          })
-          .run();
-      } else {
-        client.delete(rinSelfInstalled).where(eq(rinSelfInstalled.plugin, data.plugin)).run();
-      }
-      return;
-    }
-    case CORE_TYPES.pluginUninstalled: {
-      const data = record.data as { plugin?: unknown };
-      if (typeof data?.plugin === "string") {
-        client.delete(rinSelfInstalled).where(eq(rinSelfInstalled.plugin, data.plugin)).run();
-      }
-      return;
-    }
-    case "agent.attached": {
-      const data = record.data as { agent?: unknown; session?: unknown; cwd?: unknown };
-      if (typeof data?.session === "string" && typeof data.cwd === "string" && typeof data.agent === "string") {
-        client
-          .insert(rinPresence)
-          .values({ session: data.session, agent: data.agent, cwd: data.cwd, status: "active", attachedSeq: record.seq })
-          .onConflictDoUpdate({
-            target: rinPresence.session,
-            set: { agent: data.agent, cwd: data.cwd, status: "active", attachedSeq: record.seq },
-          })
-          .run();
-      }
-      return;
-    }
-    case "agent.detached": {
-      const data = record.data as { session?: unknown };
-      if (typeof data?.session === "string") {
-        client.update(rinPresence).set({ status: "closed" }).where(eq(rinPresence.session, data.session)).run();
-      }
-      return;
-    }
-    case "history.session.ended": {
-      const name = sessionNameOf((record.data as { session?: unknown })?.session);
-      if (name !== undefined) {
-        client.update(rinPresence).set({ status: "closed" }).where(eq(rinPresence.session, name)).run();
-      }
-      return;
-    }
-    case "history.session.paused":
-    case "history.session.seen":
-    case "session.progress": {
-      const name = sessionNameOf((record.data as { session?: unknown })?.session);
-      if (name !== undefined) {
-        client
-          .update(rinPresence)
-          .set({ status: record.type === "history.session.paused" ? "paused" : "active" })
-          .where(and(eq(rinPresence.session, name), inArray(rinPresence.status, ["active", "paused"])))
-          .run();
-      }
-      return;
-    }
-    case MessageSent.name: {
-      const parsed = MessageEnvelope.safeParse(record.data);
-      if (!parsed.success) return;
-      const data = parsed.data;
-      if (
-        data.from.kind !== "owner" ||
-        data.to.kind !== "agent" ||
-        data.to.id !== RIN_AGENT ||
-        data.replyTo?.channel !== "cockpit"
-      ) {
-        return;
-      }
-      client
-        .insert(rinConversationMessages)
-        .values({
-          seq: record.seq,
-          id: data.id,
-          turn: data.id,
-          conversation: data.replyTo.conversation,
-          sender: "owner",
-          text: contentText(data),
-          at: record.at,
-          delivery: "waiting",
-        })
-        .onConflictDoNothing({ target: rinConversationMessages.seq })
-        .run();
-      return;
-    }
-    case AgentTurnReplied.name: {
-      const parsed = AgentTurnReplied.schema.safeParse(record.data);
-      if (!parsed.success) return;
-      const data = parsed.data;
-      if (data.agent !== RIN_AGENT || data.replyTo.channel !== "cockpit") return;
-      const hasIncoming = client
-        .select({ seq: rinConversationMessages.seq })
-        .from(rinConversationMessages)
-        .where(
-          and(
-            eq(rinConversationMessages.sender, "owner"),
-            eq(rinConversationMessages.conversation, data.replyTo.conversation),
-            eq(rinConversationMessages.turn, data.turn),
-          ),
-        )
-        .limit(1)
-        .get();
-      if (hasIncoming === undefined) return;
-      client
-        .insert(rinConversationMessages)
-        .values({
-          seq: record.seq,
-          id: String(record.id),
-          turn: data.turn,
-          conversation: data.replyTo.conversation,
-          sender: "rin",
-          text: data.text,
-          at: record.at,
-          delivery: null,
-        })
-        .onConflictDoNothing({ target: rinConversationMessages.seq })
-        .run();
-      return;
-    }
-    case AgentTurnDelivered.name: {
-      const parsed = AgentTurnDelivered.schema.safeParse(record.data);
-      if (!parsed.success || parsed.data.agent !== RIN_AGENT) return;
-      client
-        .update(rinConversationMessages)
-        .set({ delivery: "delivered" })
-        .where(and(eq(rinConversationMessages.sender, "owner"), eq(rinConversationMessages.turn, parsed.data.turn)))
-        .run();
-      return;
-    }
-    case AgentTurnFailed.name: {
-      const parsed = AgentTurnFailed.schema.safeParse(record.data);
-      if (!parsed.success || parsed.data.agent !== RIN_AGENT) return;
-      client
-        .update(rinConversationMessages)
-        .set({ delivery: parsed.data.status })
-        .where(
-          and(
-            eq(rinConversationMessages.sender, "owner"),
-            eq(rinConversationMessages.turn, parsed.data.turn),
-            sql`${rinConversationMessages.delivery} IS NOT 'delivered'`,
-          ),
-        )
-        .run();
-      return;
-    }
+  const subject = subjectParts(data.subject);
+  const before = client
+    .select({ at: rinAttentionItems.at, seq: rinAttentionItems.seq, createdSeq: rinAttentionItems.createdSeq })
+    .from(rinAttentionItems)
+    .where(eq(rinAttentionItems.item, data.item))
+    .get();
+  upsertAttentionItem(client, {
+    item: data.item,
+    subjectKind: subject.kind,
+    subjectId: subject.id,
+    text: data.text,
+    status: "unsure",
+    presented: true,
+    until: null,
+    why: null,
+    rule: data.rule ?? null,
+    at: before?.at ?? meta.at,
+    seq: before?.seq ?? meta.seq,
+    createdSeq: before?.createdSeq ?? meta.seq,
+  });
+}
+
+export function writeAttentionSaid(
+  client: DrizzleDb,
+  data: { item: ItemId; subject: Subject; text: string; rule?: RuleId },
+  meta: { at: number; seq: number },
+): void {
+  const subject = subjectParts(data.subject);
+  const before = client
+    .select({
+      status: rinAttentionItems.status,
+      at: rinAttentionItems.at,
+      seq: rinAttentionItems.seq,
+      createdSeq: rinAttentionItems.createdSeq,
+    })
+    .from(rinAttentionItems)
+    .where(eq(rinAttentionItems.item, data.item))
+    .get();
+  if (before?.status !== "sending") {
+    client
+      .insert(rinAttentionSaid)
+      .values({ seq: meta.seq, item: data.item, at: meta.at })
+      .onConflictDoNothing({ target: rinAttentionSaid.seq })
+      .run();
   }
+  upsertAttentionItem(client, {
+    item: data.item,
+    subjectKind: subject.kind,
+    subjectId: subject.id,
+    text: data.text,
+    status: "said",
+    presented: true,
+    until: null,
+    why: null,
+    rule: data.rule ?? null,
+    at: before?.at ?? meta.at,
+    seq: before?.seq ?? meta.seq,
+    createdSeq: before?.createdSeq ?? meta.seq,
+  });
+}
+
+export function writeAttentionDropped(client: DrizzleDb, item: ItemId): void {
+  client
+    .update(rinAttentionItems)
+    .set({ status: "dropped", until: null })
+    .where(and(eq(rinAttentionItems.item, item), inArray(rinAttentionItems.status, ["held", "sending"])))
+    .run();
+}
+
+export function markCorrectionsAsked(client: DrizzleDb, about: Topic, corrections: readonly CorrectionId[]): void {
+  if (corrections.length === 0) return;
+  client
+    .update(rinCorrections)
+    .set({ asked: true })
+    .where(and(eq(rinCorrections.about, about), inArray(rinCorrections.correction, [...corrections])))
+    .run();
+}
+
+export function writeSelfEditClaimed(client: DrizzleDb, edit: string): void {
+  client.update(rinSelfEdits).set({ status: "installing" }).where(eq(rinSelfEdits.edit, edit)).run();
+}
+
+export function writeSelfEditSettled(
+  client: DrizzleDb,
+  edit: string,
+  outcome: string,
+  detail?: string,
+): void {
+  client
+    .update(rinSelfEdits)
+    .set({ status: outcome, ...(detail === undefined ? {} : { detail }) })
+    .where(eq(rinSelfEdits.edit, edit))
+    .run();
+}
+
+export function upsertInboxTurn(
+  client: DrizzleDb,
+  data: { turn: string; kind: "message" | "fact"; author: TurnAuthor; text: string },
+  meta: { at: number; seq: number },
+): void {
+  const decided =
+    client
+      .select({ seq: rinAttentionDecisions.seq })
+      .from(rinAttentionDecisions)
+      .where(and(eq(rinAttentionDecisions.subjectKind, "turn"), eq(rinAttentionDecisions.subjectId, data.turn)))
+      .limit(1)
+      .get() !== undefined;
+  client
+    .insert(rinInbox)
+    .values({
+      turn: data.turn,
+      kind: data.kind,
+      authorJson: JSON.stringify(data.author),
+      text: firstLine(data.text, 300),
+      decided,
+      at: meta.at,
+      seq: meta.seq,
+    })
+    .onConflictDoNothing({ target: rinInbox.turn })
+    .run();
+}
+
+export function upsertPresenceAttached(
+  client: DrizzleDb,
+  data: { session: string; agent: string; cwd: string },
+  seq: number,
+): void {
+  client
+    .insert(rinPresence)
+    .values({ session: data.session, agent: data.agent, cwd: data.cwd, status: "active", attachedSeq: seq })
+    .onConflictDoUpdate({
+      target: rinPresence.session,
+      set: { agent: data.agent, cwd: data.cwd, status: "active", attachedSeq: seq },
+    })
+    .run();
+}
+
+export function markPresenceClosed(client: DrizzleDb, session: string): void {
+  client.update(rinPresence).set({ status: "closed" }).where(eq(rinPresence.session, session)).run();
+}
+
+export function markPresenceActivity(client: DrizzleDb, sessionData: unknown, paused: boolean): void {
+  const name = sessionNameOf(sessionData);
+  if (name === undefined) return;
+  client
+    .update(rinPresence)
+    .set({ status: paused ? "paused" : "active" })
+    .where(and(eq(rinPresence.session, name), inArray(rinPresence.status, ["active", "paused"])))
+    .run();
+}
+
+export function insertOwnerConversationMessage(
+  client: DrizzleDb,
+  message: Message,
+  meta: { at: number; seq: number },
+): void {
+  if (
+    message.from.kind !== "owner" ||
+    message.to.kind !== "agent" ||
+    message.to.id !== RIN_AGENT ||
+    message.replyTo?.channel !== "cockpit"
+  ) {
+    return;
+  }
+  client
+    .insert(rinConversationMessages)
+    .values({
+      seq: meta.seq,
+      id: message.id,
+      turn: message.id,
+      conversation: message.replyTo.conversation,
+      sender: "owner",
+      text: contentText(message),
+      at: meta.at,
+      delivery: "waiting",
+    })
+    .onConflictDoNothing({ target: rinConversationMessages.seq })
+    .run();
+}
+
+export function insertRinConversationReply(
+  client: DrizzleDb,
+  reply: { agent: string; turn: string; text: string; replyTo: { channel: string; conversation?: string } },
+  meta: { id: string; at: number; seq: number },
+): void {
+  if (reply.agent !== RIN_AGENT || reply.replyTo.channel !== "cockpit" || reply.replyTo.conversation === undefined) return;
+  const hasIncoming =
+    client
+      .select({ seq: rinConversationMessages.seq })
+      .from(rinConversationMessages)
+      .where(
+        and(
+          eq(rinConversationMessages.sender, "owner"),
+          eq(rinConversationMessages.conversation, reply.replyTo.conversation),
+          eq(rinConversationMessages.turn, reply.turn),
+        ),
+      )
+      .limit(1)
+      .get() !== undefined;
+  if (!hasIncoming) return;
+  client
+    .insert(rinConversationMessages)
+    .values({
+      seq: meta.seq,
+      id: meta.id,
+      turn: reply.turn,
+      conversation: reply.replyTo.conversation,
+      sender: "rin",
+      text: reply.text,
+      at: meta.at,
+      delivery: null,
+    })
+    .onConflictDoNothing({ target: rinConversationMessages.seq })
+    .run();
+}
+
+export function updateConversationDelivery(
+  client: DrizzleDb,
+  turn: string,
+  agent: string,
+  delivery: Delivery,
+): void {
+  if (agent !== RIN_AGENT) return;
+  const whereClause =
+    delivery === "delivered"
+      ? and(eq(rinConversationMessages.sender, "owner"), eq(rinConversationMessages.turn, turn))
+      : and(
+          eq(rinConversationMessages.sender, "owner"),
+          eq(rinConversationMessages.turn, turn),
+          sql`${rinConversationMessages.delivery} IS NOT 'delivered'`,
+        );
+  client.update(rinConversationMessages).set({ delivery }).where(whereClause).run();
 }
 
 // ---- indexed queries: cases ---------------------------------------------------------------------------------
@@ -1821,7 +1654,11 @@ export function getSelfEdit(client: DrizzleDb, edit: string) {
   return client.select().from(rinSelfEdits).where(eq(rinSelfEdits.edit, edit)).get();
 }
 
-export function listSelfHistory(client: DrizzleDb, mode: SelfEditMode): ReturnType<typeof rinSelfHistory.output.parse> {
+export function listSelfHistory(
+  client: DrizzleDb,
+  mode: SelfEditMode,
+  pluginEvents: readonly StoredRecord[],
+): ReturnType<typeof rinSelfHistory.output.parse> {
   const edits = client
     .select()
     .from(rinSelfEdits)
@@ -1839,13 +1676,19 @@ export function listSelfHistory(client: DrizzleDb, mode: SelfEditMode): ReturnTy
       ...(row.detail === null ? {} : { detail: row.detail }),
     }));
 
-  const installed = client
-    .select({ plugin: rinSelfInstalled.plugin, hash: rinSelfInstalled.hash, version: rinSelfInstalled.version })
-    .from(rinSelfInstalled)
-    .orderBy(asc(rinSelfInstalled.seq))
-    .all();
+  const proposed = new Set(edits.map((e) => `${e.plugin}:${e.hash}`));
+  const installed = new Map<string, ReturnType<typeof rinSelfHistory.output.parse>["installed"][number]>();
+  for (const row of pluginEvents) {
+    const parsed = pluginInstall.output.safeParse(row.data);
+    if (parsed.success && proposed.has(`${parsed.data.plugin}:${parsed.data.hash}`)) {
+      installed.set(parsed.data.plugin, parsed.data);
+    } else {
+      const pluginName = (row.data as { plugin?: unknown })?.plugin;
+      if (typeof pluginName === "string") installed.delete(pluginName);
+    }
+  }
 
-  return { mode, edits, installed };
+  return { mode, edits, installed: [...installed.values()] };
 }
 
 // ---- indexed queries: inbox & conversation ------------------------------------------------------------------

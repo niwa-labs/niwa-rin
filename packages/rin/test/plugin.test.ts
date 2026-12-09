@@ -429,6 +429,7 @@ test("a fact of her inbox, a task's outcome, can be decided about by the id her 
   const w = await world();
   await w.agents("agent.turn.queued", { agent: "rin", turn: "fact-0a0a0a", kind: "fact", author: { kind: "niwa", by: "tasks" }, text: "Task task-1 is done: two comments\nmore" });
   await w.agents("agent.turn.queued", { agent: "lead", turn: "fact-0b0b0b", kind: "fact", author: { kind: "niwa", by: "tasks" }, text: "not hers" });
+  await eventually(async () => (await w.rin.call(rinInbox, {})).turns.length === 1);
   const before = await w.rin.call(rinInbox, {});
   expect(before.turns).toEqual([{ turn: "fact-0a0a0a", kind: "fact", from: { kind: "niwa", by: "tasks" }, text: "Task task-1 is done: two comments", decided: false }]);
   const held = await w.rin.call(rinAttend, { subject: { kind: "turn", turn: before.turns[0]!.turn }, decision: "next-contact", text: "The review task is done: two comments" });
@@ -445,6 +446,7 @@ test("the conversation shows what he wrote with where it stands, and what she wr
   const second = await w.owner.call(messageSendRef, { to: { kind: "agent", id: "rin" }, replyTo, body: { type: "update", text: "And the docs" } });
   const third = await w.owner.call(messageSendRef, { to: { kind: "agent", id: "rin" }, replyTo, body: { type: "update", text: "And the tests" } });
   await w.lead.call(messageSendRef, { to: { kind: "agent", id: "rin" }, body: { type: "update", text: "not his" } });
+  await eventually(async () => (await w.owner.call(rinConversation, {})).messages.length === 3);
   expect((await w.owner.call(rinConversation, {})).messages.map((one) => [one.text, one.from, one.delivery])).toEqual([
     ["Review the migration", "owner", "waiting"],
     ["And the docs", "owner", "waiting"],
@@ -454,6 +456,10 @@ test("the conversation shows what he wrote with where it stands, and what she wr
   await w.agents("agent.turn.failed", { agent: "rin", turn: second.id, status: "unsent", reason: "the harness is gone" });
   await w.rin.call(messageSendRef, { to: { kind: "owner" }, body: { type: "update", text: "Unrouted outbound message" } });
   await w.agents("agent.turn.replied", { agent: "rin", turn: first.id, replyTo, text: "Done: two comments" });
+  await eventually(async () => {
+    const current = (await w.owner.call(rinConversation, {})).messages;
+    return current.length === 4 && current[0]?.delivery === "delivered" && current[1]?.delivery === "unsent";
+  });
   const { messages } = await w.owner.call(rinConversation, {});
   expect(messages.map((one) => [one.id === third.id ? "third" : one.text, one.from, one.delivery])).toEqual([
     ["Review the migration", "owner", "delivered"],
@@ -653,6 +659,7 @@ test("her briefing shows what waits, also to the attach that brought it up", asy
   expect((await w.rin.call(rinContext, {})).working).toEqual([{ session: "claude s1", cwd: "/work/a", agent: "rin" }]);
 
   await w.agents("agent.attached", { agent: "rin", session: "claude s2", cwd: "/work/a" });
+  await eventually(async () => (await w.owner.call(rinBriefing, { agent: "rin" })).text === "");
   expect((await w.owner.call(rinBriefing, { agent: "rin" })).text).toBe("");
 });
 
@@ -1169,7 +1176,6 @@ for (const [boundary, mode, expected] of [
         db.run("DELETE FROM links WHERE from_id IN (SELECT id FROM records WHERE seq > ?)", [checkpoint.seq]);
         db.run("DELETE FROM records WHERE seq > ?", [checkpoint.seq]);
         db.run("UPDATE rin_self_edits SET status = 'installing', detail = NULL WHERE edit = ?", [proposed.edit]);
-        if (boundary !== "receipt") db.run("DELETE FROM rin_self_installed");
       } finally {
         db.close();
       }
