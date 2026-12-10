@@ -2545,5 +2545,5 @@ export function rinPlugin(options: RinOptions): Plugin {
         rules: ruledRuleCount(api.db.client),
       };
     });
-  }, { summary: "Personal agent inbox, attention, charter, and cases" });
+  }, { summary: "Personal agent inbox, attention, charter, and cases", skill: "niwa-rin" });
 }

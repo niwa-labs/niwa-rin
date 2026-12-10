@@ -168,6 +168,7 @@ test("rin plugin exposes summary and marks all 7 internal actions internal: true
   const described = (await w.host.describe()) as Description;
   const rinSummary = described.plugins?.find((p) => String(p.name) === "rin");
   expect(rinSummary?.summary).toBe("Personal agent inbox, attention, charter, and cases");
+  expect(rinSummary?.skill).toBe("niwa-rin");
 
   const expectedInternal = [
     "rin.internal.occasion",
