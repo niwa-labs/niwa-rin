@@ -11,7 +11,7 @@ import { AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/agen
 import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/memory/records";
 import { messageSendRef } from "@niwa-labs/messages/records";
 import { requests } from "@niwa-labs/requests";
-import { RequestCreated, requestAsk } from "@niwa-labs/requests/records";
+import { requestAsk } from "@niwa-labs/requests/records";
 import { RunFinished, RunRequested, RunStarted } from "@niwa-labs/workflow/records";
 import { connect, connectAsOwner, createNiwa, eventually, messages, tempHome, testClock, timers } from "@niwa-labs/testing";
 

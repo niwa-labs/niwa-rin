@@ -211,18 +211,18 @@ function Attention() {
   const counts = useCall(rinAttention, { countsOnly: true }, { refreshOn: { types: ["rin.*"] } });
   const active = useCall(
     rinAttention,
-    { limit: 20, ...(activeCursor === undefined ? {} : { cursor: activeCursor }) },
+    { detail: "full", limit: 20, ...(activeCursor === undefined ? {} : { cursor: activeCursor }) },
     { refreshOn: { types: ["rin.*"] } },
   );
   // Load unsure items explicitly so an empty or large first page never hides an unconfirmed delivery.
   const unsure = useCall(
     rinAttention,
-    { status: "unsure", limit: 20, ...(unsureCursor === undefined ? {} : { cursor: unsureCursor }) },
+    { status: "unsure", detail: "full", limit: 20, ...(unsureCursor === undefined ? {} : { cursor: unsureCursor }) },
     { refreshOn: { types: ["rin.*"] } },
   );
   const history = useCall(
     rinAttention,
-    { status: historyStatus, limit: 20, ...(historyCursor === undefined ? {} : { cursor: historyCursor }) },
+    { status: historyStatus, detail: "full", limit: 20, ...(historyCursor === undefined ? {} : { cursor: historyCursor }) },
     { refreshOn: { types: ["rin.*"] } },
   );
 
@@ -378,12 +378,12 @@ function Charter() {
   const cursor = cursors.at(-1);
   const active = useCall(
     rinCharter,
-    { limit: 20, ...(cursor === undefined ? {} : { cursor }) },
+    { detail: "full", limit: 20, ...(cursor === undefined ? {} : { cursor }) },
     { refreshOn: { types: ["rin.charter.*", "rin.corrected"] } },
   );
   const proposed = useCall(
     rinCharter,
-    { status: "proposed", limit: 20 },
+    { status: "proposed", detail: "full", limit: 20 },
     { refreshOn: { types: ["rin.charter.*", "rin.corrected"] } },
   );
   const retire = useAction(rinCharterRetire);
@@ -477,7 +477,7 @@ function Promises() {
           }
         }}
       />
-      {history.length || historyCursors.length > 0 ? (
+      {history.length > 0 || historyCursors.length > 0 || allPromises.data.nextCursor !== undefined ? (
         <details className="space-y-2">
           <summary className="cursor-pointer text-sm font-medium">Завершённые поручения ({history.length})</summary>
           {history.length ? list(history) : <Quiet>На этой странице завершённых поручений нет.</Quiet>}
@@ -573,12 +573,12 @@ function SelfEdits() {
 
   const installedHistory = useCall(
     rinSelfHistory,
-    { section: "installed", limit: 20, ...(installedCursor === undefined ? {} : { cursor: installedCursor }) },
+    { section: "installed", detail: "full", limit: 20, ...(installedCursor === undefined ? {} : { cursor: installedCursor }) },
     { refreshOn: { types: ["rin.self-edit.*", "niwa.plugin.*"] } },
   );
   const editsHistory = useCall(
     rinSelfHistory,
-    { section: "edits", limit: 20, ...(editCursor === undefined ? {} : { cursor: editCursor }) },
+    { section: "edits", detail: "full", limit: 20, ...(editCursor === undefined ? {} : { cursor: editCursor }) },
     { refreshOn: { types: ["rin.self-edit.*", "niwa.plugin.*"] } },
   );
   const uninstall = useAction(uninstallAction);
