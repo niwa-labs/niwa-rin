@@ -51,8 +51,9 @@ test("on a whole host she is the default agent, and what she holds is in her bri
   const rinSession = await connect({ home: home.path, id: "session:rin", token: niwa.issueToken(principalOf("session", RIN_AGENT), { grant: grant(["rin.*"]) }) });
   cleanups.push(() => rinSession.close());
 
-  const got = await owner.call(agentGet, { agent: RIN_AGENT });
+  const got = await owner.call(agentGet, { agent: RIN_AGENT, includeDefinition: true });
   expect(got.definition.tools).toBe("niwa-only");
+  if (!("hands" in got.definition)) throw new Error("expected full definition when includeDefinition is true");
   expect(got.definition.hands).toContain("rin.attend");
   expect(got.definition.hands).toContain("rin.charter.learn");
 
@@ -61,10 +62,10 @@ test("on a whole host she is the default agent, and what she holds is in her bri
   expect(held.outcome).toBe("held");
   expect((await owner.call(agentBriefing, { agent: RIN_AGENT })).text).toContain("What Rin holds for you:\n- The review is done: two comments");
 
-  const attached = await owner.call(agentAttach, { harness: FAKE_HARNESS, native: "s1", cwd: "/work" });
+  const attached = await owner.call(agentAttach, { harness: FAKE_HARNESS, native: "s1", cwd: "/work", includeBriefing: true });
   expect(attached.agent).toBe(RIN_AGENT);
   expect(attached.briefing).toContain("- The review is done: two comments");
-  await eventually(async () => (await owner.call(rinAttention, { status: "brought" })).items.length === 1);
+  await eventually(async () => ((await owner.call(rinAttention, { status: "brought" })).items?.length ?? 0) === 1);
   expect((await owner.call(agentBriefing, { agent: RIN_AGENT })).text).toContain("- The review is done: two comments");
 });
 

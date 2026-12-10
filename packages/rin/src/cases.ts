@@ -1,6 +1,6 @@
 import { AgentTurnReplied } from "@niwa-labs/agent/records";
 import type { TurnAuthor } from "@niwa-labs/agent/records";
-import { action, actionRef } from "@niwa-labs/core";
+import { ValidationError, action, actionRef, decodeCursor, encodeCursor, hashCursorFilter } from "@niwa-labs/core";
 import type { Caller, HandlerContext, JournalReader, StoredRecord } from "@niwa-labs/core";
 import type { ActionDbTransaction, DrizzleDb, PluginApi } from "@niwa-labs/plugin";
 import { RequestAnswered } from "@niwa-labs/requests/records";
@@ -9,7 +9,7 @@ import { z } from "zod";
 
 import { CaseClosed, CaseId, CaseTracked, rinCaseClose, rinCaseList, rinCaseTrack } from "./case-records.ts";
 import type { CaseSignal } from "./case-records.ts";
-import { findOpenCasesByRequest, findOpenCasesByTurn, getCase, listOpenCases, writeCaseClosed, writeCaseTracked, writeOccasionEnded } from "./db.ts";
+import { findOpenCasesByRequest, findOpenCasesByTurn, getCase, listOpenCases, listOpenCasesPage, writeCaseClosed, writeCaseTracked, writeOccasionEnded } from "./db.ts";
 import type { CaseRow } from "./db.ts";
 import { OccasionEnded } from "./records.ts";
 
@@ -35,9 +35,13 @@ interface Cases {
 
 const rinInternalCaseClose = actionRef("rin.internal.case.close", {
   description: "Internal handler action to close a case atomically.",
+  internal: true,
   input: CaseClosed.schema,
   output: z.object({ case: CaseId }),
 });
+
+const DEFAULT_CASE_LIMIT = 10;
+const CaseCursorSchema = z.object({ due: z.number().int(), case: CaseId });
 
 export function installCases(api: PluginApi, dependencies: Cases) {
   const { journal, serially, checkCaller, makeId, unknownCase, openOccasion, endingOccasion, requireHandler } = dependencies;
@@ -125,10 +129,83 @@ export function installCases(api: PluginApi, dependencies: Cases) {
     recovery: "repeat",
     effect: "read",
     world: "niwa",
-    run: (_input, ctx) => {
+    run: (input, ctx) => {
       checkCaller(ctx.caller);
+      const formatCase = (row: CaseRow, includeSignal: boolean) => ({
+        case: row.case,
+        subject: row.subject,
+        expected: row.expected,
+        due: row.due,
+        ...(includeSignal
+          ? row.signal === undefined
+            ? {}
+            : { signal: row.signal }
+          : row.signal === undefined
+            ? {}
+            : { hasSignal: true as const }),
+      });
+
+      if (input.case !== undefined) {
+        if (input.cursor !== undefined) {
+          throw new ValidationError('cannot combine "case" with "cursor" in "rin.case.list"');
+        }
+        const row = trackedById(input.case);
+        if (row === undefined || !open(row)) return { cases: [] };
+        if (input.dueBefore !== undefined && row.due > input.dueBefore) return { cases: [] };
+        const includeSignal = input.detail !== "summary";
+        return { cases: [formatCase(row, includeSignal)] };
+      }
+
+      const limit = input.limit ?? DEFAULT_CASE_LIMIT;
+      const filterHash = hashCursorFilter({ dueBefore: input.dueBefore ?? null });
+      let after: { readonly due: number; readonly case: string } | undefined =
+        input.cursor === undefined
+          ? undefined
+          : decodeCursor(input.cursor, {
+              action: rinCaseList.name,
+              filterHash,
+              keySchema: CaseCursorSchema,
+            }).key;
+
+      const matched: CaseRow[] = [];
+      let hasMore = false;
+      const batchSize = Math.min(Math.max(limit + 1, 20), 200);
+
+      while (api.db.open && matched.length <= limit) {
+        const batch = listOpenCasesPage(api.db.client, {
+          ...(input.dueBefore === undefined ? {} : { dueBefore: input.dueBefore }),
+          limit: batchSize,
+          ...(after === undefined ? {} : { after }),
+        });
+        if (batch.length === 0) break;
+        for (const row of batch) {
+          if (open(row)) {
+            matched.push(row);
+            if (matched.length > limit) {
+              hasMore = true;
+              break;
+            }
+          }
+        }
+        if (hasMore || batch.length < batchSize) break;
+        const lastRaw = batch.at(-1)!;
+        after = { due: lastRaw.due, case: lastRaw.case };
+      }
+
+      const page = hasMore ? matched.slice(0, limit) : matched;
+      const includeSignal = input.detail === "full";
+      const last = page.at(-1);
+      const nextCursor =
+        hasMore && last !== undefined
+          ? encodeCursor({
+              a: rinCaseList.name,
+              f: filterHash,
+              k: { due: last.due, case: last.case },
+            })
+          : undefined;
       return {
-        cases: list().map(({ by: _by, status: _status, ...item }) => item),
+        cases: page.map((row) => formatCase(row, includeSignal)),
+        ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
       };
     },
   }));

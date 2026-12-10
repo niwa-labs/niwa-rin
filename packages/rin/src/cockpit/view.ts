@@ -46,9 +46,14 @@ export function whyText(item: AttentionView): string {
   return item.count !== undefined && item.count > 1 ? `${why} · повторов: ${item.count}` : why;
 }
 
-/** The tile on the home page. */
-export function tileText(items: readonly AttentionView[]): string {
-  const waiting = attentionGroups(items).waiting.length;
+/** The tile on the home page, from either an attention item list or a countsOnly summary. */
+export function tileText(
+  source: readonly AttentionView[] | { readonly held?: number; readonly sending?: number },
+): string {
+  const waiting = Array.isArray(source)
+    ? attentionGroups(source).waiting.length
+    : ((source as { readonly held?: number; readonly sending?: number }).held ?? 0) +
+      ((source as { readonly held?: number; readonly sending?: number }).sending ?? 0);
   if (waiting === 0) return "Нет отложенных сообщений";
   return waiting === 1 ? "Одно отложенное сообщение" : `Отложенные сообщения: ${waiting}`;
 }
@@ -77,7 +82,7 @@ export function charterRows(rules: readonly RuleView[]): CharterRow[] {
       text: rule.text,
       status: rule.status,
       label: RULE_LABEL[rule.status],
-      corrections: rule.corrections.length,
+      corrections: rule.correctionsCount ?? rule.corrections?.length ?? 0,
     }));
 }
 

@@ -109,14 +109,25 @@ export const EditProposal = z.object({ edit: EditId, plugin: RinModule, module: 
 export const EditOutcome = z.enum(["installed", "declined", "cancelled", "expired", "not-his", "failed", "unknown"]);
 
 /** One rule of the charter as it is read. */
+export const RuleLearning = z.object({
+  preference: CommunicationPreference,
+  basis: LearningBasis,
+  evidenceCount: z.number().int().nonnegative().optional(),
+  evidence: z.array(CorrectionEvidence).optional(),
+});
+export type RuleLearning = z.output<typeof RuleLearning>;
+
 export const RuleItem = z.object({
   rule: RuleId,
   about: Topic,
   text: Text,
+  truncated: z.literal(true).optional(),
+  totalChars: z.number().int().positive().optional(),
   status: z.enum(["proposed", "ruled", "learned", "declined", "retired"]),
-  corrections: z.array(CorrectionId),
+  correctionsCount: z.number().int().nonnegative().optional(),
+  corrections: z.array(CorrectionId).optional(),
   by: TurnAuthor.optional(),
-  learning: z.object({ preference: CommunicationPreference, basis: LearningBasis, evidence: z.array(CorrectionEvidence) }).optional(),
+  learning: RuleLearning.optional(),
 });
 export type RuleItem = z.output<typeof RuleItem>;
 
@@ -125,6 +136,8 @@ export const CorrectionItem = z.object({
   correction: CorrectionId,
   about: Topic,
   what: Text,
+  truncated: z.literal(true).optional(),
+  totalChars: z.number().int().positive().optional(),
   by: TurnAuthor,
   at: z.number(),
   /** The rule that covers it, once one was proposed for it. */
@@ -136,11 +149,35 @@ export type CorrectionItem = z.output<typeof CorrectionItem>;
 export const ItemStatus = z.enum(["held", "sending", "unsure", "said", "brought", "dropped", "dismissed"]);
 export type ItemStatus = z.output<typeof ItemStatus>;
 
+/** Per-status counts of Rin's attention items. */
+export const AttentionCounts = z.object({
+  held: z.number().int().nonnegative(),
+  sending: z.number().int().nonnegative(),
+  unsure: z.number().int().nonnegative(),
+  said: z.number().int().nonnegative(),
+  brought: z.number().int().nonnegative(),
+  dropped: z.number().int().nonnegative(),
+  dismissed: z.number().int().nonnegative(),
+});
+export type AttentionCounts = z.output<typeof AttentionCounts>;
+
+/** Per-status counts of Rin's charter rules. */
+export const CharterStatusCounts = z.object({
+  proposed: z.number().int().nonnegative(),
+  ruled: z.number().int().nonnegative(),
+  learned: z.number().int().nonnegative(),
+  declined: z.number().int().nonnegative(),
+  retired: z.number().int().nonnegative(),
+});
+export type CharterStatusCounts = z.output<typeof CharterStatusCounts>;
+
 /** One thing she meant to tell him, as it is read. */
 export const AttentionItem = z.object({
   item: ItemId,
-  subject: Subject,
+  subject: Subject.optional(),
   text: Text,
+  truncated: z.literal(true).optional(),
+  totalChars: z.number().int().positive().optional(),
   status: ItemStatus,
   /** What it waits for, while it is held. */
   until: z.enum(["contact", "quiet-end"]).optional(),
@@ -159,23 +196,38 @@ export const OccasionItem = z.object({
   key: OccasionKey,
   kind: OccasionKind,
   text: Text,
+  truncated: z.literal(true).optional(),
+  totalChars: z.number().int().positive().optional(),
   count: z.number().int().positive(),
   decision: Decision.optional(),
   at: z.number(),
 });
 export type OccasionItem = z.output<typeof OccasionItem>;
 
+const DetailLevel = z.enum(["summary", "full"]);
+const CursorParam = z.string().min(1).max(2048);
+
 export const rinNotice = actionRef("rin.notice", {
   description:
-    "Tells Rin that something happened which may matter to the owner. The key names the occasion: while an occasion of the same key holds, a repeat is counted on it and does not reach her again. `ends: true` says the occasion no longer holds (the build is green again); what she held about it is dropped. A new occasion reaches her inbox as a fact, and she decides what to do about it.",
-  input: z.object({ key: OccasionKey, kind: OccasionKind, text: Text, ends: z.boolean().optional() }),
+    "Report an event occasion by deduplication key to Rin's inbox, or pass ends=true to clear an active occasion.",
+  input: z.object({
+    key: OccasionKey.describe("Deduplication key for the ongoing occasion"),
+    kind: OccasionKind.describe("Occasion category slug"),
+    text: Text.describe("What happened and why it may matter to the owner"),
+    ends: z.boolean().optional().describe("Pass true when the condition clears (drops held items)"),
+  }),
   output: z.object({ occasion: OccasionId.optional(), status: z.enum(["opened", "repeated", "ended", "none"]) }),
 });
 
 export const rinAttend = actionRef("rin.attend", {
   description:
-    "Rin's decision about something that happened: an occasion of her attention, or a turn of her inbox. `silent` does nothing; `note` keeps it for herself; `next-contact` holds what to tell the owner until he is next in touch; `now` tells him now; `insist` raises again what she already told him, and must name a confirmed rule of her charter. Give `text`, what he is to read, for anything she tells him. Something said now waits instead during his quiet hours, or when the safety ceiling is reached, and the answer says so.",
-  input: z.object({ subject: Subject, decision: Decision, text: Text.optional(), rule: RuleId.optional() }),
+    "Record Rin's attention decision (silent, note, next-contact, now, insist) on an occasion or inbox turn, respecting quiet hours and rate ceiling.",
+  input: z.object({
+    subject: Subject.describe("Target ({kind:\"occasion\", occasion} or {kind:\"turn\", turn})"),
+    decision: Decision.describe("Action (\"silent\", \"note\", \"next-contact\", \"now\", or \"insist\")"),
+    text: Text.optional().describe("Message for the owner (required for next-contact, now, insist)"),
+    rule: RuleId.optional().describe("Confirmed charter rule id (required for insist)"),
+  }),
   output: z.object({
     decision: Decision,
     /** `sending`: it is on its way to him; if it cannot reach him, it is held for his next contact and she is told. */
@@ -187,69 +239,151 @@ export const rinAttend = actionRef("rin.attend", {
   }),
 });
 
+export const ContextSection = z.enum(["working", "charter", "occasions", "held"]);
+export type ContextSection = z.output<typeof ContextSection>;
+
 export const rinContext = actionRef("rin.context", {
   description:
-    "What Rin weighs before she speaks: whether the owner is working now (his attached sessions), whether these are his quiet hours, how much of the safety ceiling is left, her charter, the occasions that hold and what she holds for his next contact.",
-  input: z.object({}),
+    "Read Rin's pre-contact context: owner working sessions, quiet hours, rate ceiling, and top charter/occasion/held counts. Pass section for full pages.",
+  input: z.object({
+    section: ContextSection.optional().describe("Paginate \"working\", \"charter\", \"occasions\", or \"held\""),
+    detail: DetailLevel.optional().describe("Include full rule evidence and item texts in section"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max items in selected section (default 10, max 100)"),
+    cursor: CursorParam.optional().describe("Pagination cursor from previous nextCursor"),
+  }),
   output: z.object({
     at: z.number(),
-    working: z.array(z.object({ session: z.string(), cwd: z.string(), agent: AgentName })),
     quiet: z.object({ now: z.boolean(), from: z.string(), to: z.string(), ends: z.number().optional() }),
     ceiling: z.object({ count: z.number().int(), windowMs: z.number().int(), left: z.number().int() }),
-    charter: z.array(RuleItem),
-    occasions: z.array(OccasionItem),
-    held: z.array(AttentionItem),
+    counts: z.object({
+      working: z.number().int().nonnegative(),
+      charter: z.number().int().nonnegative(),
+      occasions: z.number().int().nonnegative(),
+      held: z.number().int().nonnegative(),
+    }),
+    section: ContextSection.optional(),
+    working: z.array(z.object({ session: z.string(), cwd: z.string(), agent: AgentName })).optional(),
+    charter: z.array(RuleItem).optional(),
+    occasions: z.array(OccasionItem).optional(),
+    held: z.array(AttentionItem).optional(),
+    cursors: z
+      .object({
+        working: z.string().min(1).optional(),
+        charter: z.string().min(1).optional(),
+        occasions: z.string().min(1).optional(),
+        held: z.string().min(1).optional(),
+      })
+      .optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 
 export const rinAttention = actionRef("rin.attention.list", {
-  description: "What Rin meant to tell the owner, newest first: what she holds, what she said, what was brought up, dropped or waved away.",
-  input: z.object({ status: ItemStatus.optional() }),
-  output: z.object({ items: z.array(AttentionItem), occasions: z.array(OccasionItem) }),
+  description:
+    "List Rin's attention items toward the owner. Defaults to active held/sending items (limit 10); pass status, allStatuses, countsOnly, or section=\"occasions\".",
+  input: z.object({
+    status: ItemStatus.optional().describe("Filter by status (\"held\", \"sending\", \"unsure\", \"said\", \"brought\", \"dropped\", \"dismissed\")"),
+    allStatuses: z.boolean().optional().describe("Include all historical statuses (conflicts with status)"),
+    countsOnly: z.boolean().optional().describe("Return per-status counts without item payloads"),
+    section: z.enum(["items", "occasions"]).optional().describe("Pass \"occasions\" to paginate active occasions separately"),
+    detail: DetailLevel.optional().describe("Include full text, subject, rule, and until fields"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max items per page (default 10, max 100)"),
+    cursor: CursorParam.optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    counts: AttentionCounts.optional(),
+    items: z.array(AttentionItem).optional(),
+    occasions: z.array(OccasionItem).optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const rinDismiss = actionRef("rin.attention.dismiss", {
-  description: "The owner waves away something Rin told him or holds for him: it is not brought up again, and she learns from it as from a correction.",
-  input: z.object({ item: ItemId, reason: z.string().min(1).optional() }),
+  description:
+    "Dismiss an attention item held or sent by Rin and record a behavioral correction from it (owner only).",
+  input: z.object({
+    item: ItemId.describe("Attention item id (att-...) from rin.attention.list"),
+    reason: z.string().min(1).optional().describe("Optional explanation of why it was unwanted"),
+  }),
   output: z.object({ item: ItemId, correction: CorrectionId }),
 });
 
 export const rinCorrect = actionRef("rin.correct", {
   description:
-    "Writes down a correction of the owner's: what she did that he did not want, and what he wants instead, as one plain sentence that still makes sense a month from now. `about` is what it concerns (`attention.ci`, `tone`, `memory`). The owner may write one himself; Rin writes one only from his own words and gives the id of the record that holds them as `source`.",
-  input: z.object({ about: Topic, what: Text, source: z.string().min(1).optional() }),
+    "Record a durable owner behavioral correction on a topic (citing source record id when written by Rin).",
+  input: z.object({
+    about: Topic.describe("Topic slug (e.g. \"attention.ci\", \"tone\", \"memory\")"),
+    what: Text.describe("Self-contained one-sentence preference statement"),
+    source: z.string().min(1).optional().describe("Journal record id holding the owner's words (required for Rin)"),
+  }),
   output: z.object({ correction: CorrectionId }),
 });
 
 export const rinCharterPropose = actionRef("rin.charter.propose", {
   description:
-    "Proposes a rule of Rin's charter: how the owner wants her to act, in one sentence, with what it is about and the corrections it covers. It becomes part of the charter only once the owner confirms it; a rule the owner proposes himself stands at once.",
-  input: z.object({ about: Topic, text: Text, corrections: z.array(CorrectionId).default([]) }),
+    "Propose a charter rule on a topic (active immediately when proposed by owner, else awaiting owner confirmation).",
+  input: z.object({
+    about: Topic.describe("Topic slug the rule governs"),
+    text: Text.describe("One-sentence behavioral rule"),
+    corrections: z.array(CorrectionId).default([]).describe("Correction ids covered by this rule (default [])"),
+  }),
   output: z.object({ rule: RuleId, status: z.enum(["proposed", "ruled"]) }),
 });
 
 export const rinCharterLearn = actionRef("rin.charter.learn", {
-  description: "In auto charter mode, Rin applies a communication preference. Give a correction with the owner's explicit words, or separate corrections for a recurring pattern. There can be one active learned preference per topic.",
-  input: z.object({ about: Topic, preference: CommunicationPreference, basis: LearningBasis, corrections: z.array(CorrectionId).min(1) }),
+  description:
+    "Apply a learned communication preference on a topic in auto charter mode from explicit owner words or recurring corrections.",
+  input: z.object({
+    about: Topic.describe("Topic slug (one active learned preference per topic)"),
+    preference: CommunicationPreference.describe("Style (\"concise\", \"more-context\", \"bullet-list\", \"plain-language\", \"no-humor\", \"action-first\", \"next-contact\")"),
+    basis: LearningBasis.describe("Evidence kind (\"explicit\" or \"pattern\")"),
+    corrections: z.array(CorrectionId).min(1).describe("Supporting correction ids"),
+  }),
   output: z.object({ rule: RuleId, status: z.literal("learned") }),
 });
 
 export const rinCharterRetire = actionRef("rin.charter.retire", {
-  description: "The owner takes a rule out of Rin's charter.",
-  input: z.object({ rule: RuleId, reason: z.string().min(1).optional() }),
+  description: "Retire an active rule from Rin's charter (owner only).",
+  input: z.object({
+    rule: RuleId.describe("Charter rule id to retire"),
+    reason: z.string().min(1).optional().describe("Optional retirement reason"),
+  }),
   output: z.object({ rule: RuleId }),
 });
 
 export const rinCharter = actionRef("rin.charter", {
-  description: "Rin's charter: owner-confirmed and proposed rules, communication preferences Rin learned, and their evidence.",
-  input: z.object({}),
-  output: z.object({ rules: z.array(RuleItem), corrections: z.array(CorrectionItem) }),
+  description:
+    "Read active confirmed and learned rules in Rin's charter with status counts. Pass status, section=\"corrections\", or detail for history and evidence.",
+  input: z.object({
+    status: z.enum(["proposed", "ruled", "learned", "declined", "retired"]).optional().describe("Filter rules (\"proposed\", \"ruled\", \"learned\", \"declined\", \"retired\")"),
+    about: Topic.optional().describe("Filter rules or corrections by topic prefix"),
+    section: z.enum(["rules", "corrections"]).optional().describe("Select \"rules\" (default) or \"corrections\""),
+    rule: RuleId.optional().describe("Read one specific charter rule by id"),
+    correction: CorrectionId.optional().describe("Read one specific correction by id"),
+    detail: DetailLevel.optional().describe("Include full correction bodies and learning evidence"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max rows per page (default 10, max 100)"),
+    cursor: CursorParam.optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    rules: z.array(RuleItem).optional(),
+    corrections: z.array(CorrectionItem).optional(),
+    countsByStatus: CharterStatusCounts,
+    correctionsCount: z.number().int().nonnegative(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const rinSelfInstall = actionRef("rin.self.install", {
   description:
-    "Proposes installing a plugin of Rin’s group (rin/*) from a module file. Say what the plugin does and why. The host’s selfEdit setting controls whether the owner must approve the specific file hash.",
-  input: z.object({ plugin: z.string().min(1), module: z.string().min(1), why: Text }),
+    "Propose or install a dynamic rin/* plugin module according to the host's selfEdit approval policy.",
+  input: z.object({
+    plugin: z.string().min(1).describe("Target plugin name under rin/*"),
+    module: z.string().min(1).describe("Absolute path to plugin module file"),
+    why: Text.describe("Explanation of what the plugin changes and why"),
+  }),
   output: z.object({ edit: EditId, hash: z.string() }),
 });
 
@@ -261,31 +395,69 @@ export const pluginInstall = actionRef("plugin.install", {
   target: (input) => input.plugin,
 });
 
+export const SelfEditEntry = EditProposal.extend({
+  whyTruncated: z.literal(true).optional(),
+  at: z.number(),
+  status: z.union([EditOutcome, z.enum(["pending", "installing"])]),
+  detail: z.string().optional(),
+  detailTruncated: z.literal(true).optional(),
+});
+export type SelfEditEntry = z.output<typeof SelfEditEntry>;
+
+export const InstalledRinPlugin = z.object({
+  plugin: z.string(),
+  hash: Hash,
+  version: z.string(),
+});
+export type InstalledRinPlugin = z.output<typeof InstalledRinPlugin>;
+
 export const rinSelfHistory = actionRef("rin.self.history", {
-  description: "Rin's proposed and completed module installations and their current status.",
-  input: z.object({}),
+  description:
+    "Read Rin's selfEdit mode, recent rin/* module edit proposals (default limit 10), and active installed hashes.",
+  input: z.object({
+    plugin: z.string().min(1).optional().describe("Filter edits and installed state by rin/* plugin name"),
+    edit: EditId.optional().describe("Read one specific module edit proposal by id"),
+    section: z.enum(["edits", "installed"]).optional().describe("Select \"edits\" (default) or \"installed\""),
+    detail: DetailLevel.optional().describe("Include full why rationale, error detail, and 64-hex hashes"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max items per page (default 10, max 100)"),
+    cursor: CursorParam.optional().describe("Pagination cursor from previous nextCursor"),
+  }),
   output: z.object({
     mode: SelfEditMode,
-    edits: z.array(EditProposal.extend({ at: z.number(), status: z.union([EditOutcome, z.enum(["pending", "installing"])]), detail: z.string().optional() })),
-    installed: z.array(z.object({ plugin: z.string(), hash: Hash, version: z.string() })),
+    edits: z.array(SelfEditEntry).optional(),
+    installed: z.array(InstalledRinPlugin).optional(),
+    installedCount: z.number().int().nonnegative().optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 
 export const rinInbox = actionRef("rin.inbox", {
   description:
-    "What reached Rin's inbox, newest first, with the id of each turn: a task's outcome, a promise falling due, the digest of an attached session, a message. `rin.attend` on a turn names it by that id. By default only the turns she has not decided about.",
-  input: z.object({ decided: z.boolean().optional(), limit: z.number().int().positive().max(100).default(20) }),
+    "List turns in Rin's inbox, newest first. Defaults to undecided turns (limit 10); pass decided or cursor for history.",
+  input: z.object({
+    decided: z.boolean().optional().describe("False for pending turns (default), true for decided turns"),
+    turn: TurnId.optional().describe("Read one specific inbox turn by id"),
+    detail: DetailLevel.optional().describe("Include full turn text beyond 300-char preview"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max turns per page (default 10, max 100)"),
+    cursor: CursorParam.optional().describe("Pagination cursor from previous nextCursor"),
+  }),
   output: z.object({
+    decided: z.boolean().optional(),
     turns: z.array(
       z.object({
         turn: TurnId,
         kind: z.enum(["message", "fact"]),
         from: TurnAuthor,
-        /** The first lines of what it says. */
+        /** Preview up to 300 chars in summary mode; full text with detail="full" or exact turn. */
         text: z.string(),
-        decided: z.boolean(),
+        truncated: z.literal(true).optional(),
+        totalChars: z.number().int().positive().optional(),
+        decided: z.boolean().optional(),
       }),
     ),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 
@@ -295,8 +467,14 @@ export type Delivery = z.output<typeof Delivery>;
 
 export const rinConversation = actionRef("rin.conversation", {
   description:
-    "The conversation between the owner and Rin, oldest first, the last of it: what he wrote to her, with where each message stands (waiting in her inbox, delivered to her session, not delivered), and what she wrote to him.",
-  input: z.object({ conversation: z.string().min(1).default("rin"), limit: z.number().int().positive().max(200).default(50) }),
+    "Read recent messages between the owner and Rin with delivery status. Defaults to last 10 previews; pass cursor or detail for full text.",
+  input: z.object({
+    conversation: z.string().min(1).optional().describe("Conversation key (default \"rin\")"),
+    id: z.string().min(1).optional().describe("Read one specific message by id"),
+    detail: DetailLevel.optional().describe("Include untruncated message text (or pass with id)"),
+    limit: z.number().int().min(1).max(200).optional().describe("Max messages per page (default 10, max 200)"),
+    cursor: CursorParam.optional().describe("Pagination cursor for older messages"),
+  }),
   output: z.object({
     messages: z.array(
       z.object({
@@ -304,11 +482,15 @@ export const rinConversation = actionRef("rin.conversation", {
         turn: TurnId.optional(),
         from: z.enum(["owner", "rin"]),
         text: z.string(),
+        truncated: z.literal(true).optional(),
+        totalChars: z.number().int().positive().optional(),
         at: z.number(),
         /** For what he wrote: where it stands. */
         delivery: Delivery.optional(),
       }),
     ),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 
@@ -324,28 +506,42 @@ export const CaseSignal = z.discriminatedUnion("kind", [
 export type CaseSignal = z.output<typeof CaseSignal>;
 
 export const CaseTrack = z.strictObject({
-  subject: z.string().trim().min(1).max(240),
-  expected: z.string().trim().min(1).max(500),
-  due: z.number().int().nonnegative().max(8_640_000_000_000_000),
-  signal: CaseSignal.optional(),
+  subject: z.string().trim().min(1).max(240).describe("Short matter identifier or title"),
+  expected: z.string().trim().min(1).max(500).describe("What reply or outcome resolves the case"),
+  due: z.number().int().nonnegative().max(8_640_000_000_000_000).describe("Follow-up deadline in epoch ms"),
+  signal: CaseSignal.optional().describe("Auto-close trigger ({kind:\"request\", request} or {kind:\"turn\", agent, turn})"),
 });
-export const CaseKey = z.strictObject({ case: CaseId });
+export const CaseKey = z.strictObject({ case: CaseId.describe("Case id from rin.case.list") });
 export const CaseReason = z.string().trim().min(1).max(400);
-export const CaseView = CaseTrack.extend({ case: CaseId });
+export const CaseView = CaseTrack.extend({
+  case: CaseId,
+  hasSignal: z.literal(true).optional(),
+});
 export type CaseView = z.output<typeof CaseView>;
 
 export const rinCaseTrack = actionRef("rin.case.track", {
-  description: "Watch a matter until a deadline (milliseconds since epoch). Describe what you are waiting for; optionally link the Niwa request or agent turn whose answer closes the case. If still open at the deadline, it becomes one occasion for Rin to consider.",
+  description:
+    "Track an open matter until an epoch-ms deadline, closing automatically on an optional request/turn signal or alerting Rin when due.",
   input: CaseTrack,
   output: CaseKey,
 });
 export const rinCaseClose = actionRef("rin.case.close", {
-  description: "Close a tracked case quietly. Any pending reminder about it is dropped.",
-  input: CaseKey.extend({ reason: CaseReason.optional() }),
+  description: "Close a tracked Rin case quietly and drop any pending reminder.",
+  input: CaseKey.extend({ reason: CaseReason.optional().describe("Optional closure reason") }),
   output: CaseKey,
 });
 export const rinCaseList = actionRef("rin.case.list", {
-  description: "List the open cases, in deadline order, with their expected replies or signals.",
-  input: z.strictObject({}),
-  output: z.object({ cases: z.array(CaseView) }),
+  description: "List open tracked Rin cases ordered by due deadline (default limit 10).",
+  input: z.strictObject({
+    dueBefore: z.number().int().nonnegative().max(8_640_000_000_000_000).optional().describe("Only cases due at or before epoch ms"),
+    case: CaseId.optional().describe("Read one specific case by id"),
+    detail: DetailLevel.optional().describe("Include full auto-close signal metadata"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max cases per page (default 10, max 100)"),
+    cursor: CursorParam.optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    cases: z.array(CaseView),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });

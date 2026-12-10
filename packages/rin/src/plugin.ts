@@ -22,7 +22,27 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CORE_TYPES, OptionIdSchema, RecordRefused, action, actionName, actionRef, agent as agentAddress, owner, record, recordId } from "@niwa-labs/core";
+import {
+  CORE_TYPES,
+  OptionIdSchema,
+  RecordRefused,
+  SUMMARY_DEFAULT_MAX_BYTES,
+  SUMMARY_HARD_MAX_BYTES,
+  ValidationError,
+  action,
+  actionName,
+  actionRef,
+  agent as agentAddress,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  owner,
+  packPageWithinBytes,
+  previewText,
+  record,
+  recordId,
+  sliceFieldUtf8,
+} from "@niwa-labs/core";
 import type { Address, Caller, HandlerContext, JournalReader, OperationId, RecordType, StoredRecord } from "@niwa-labs/core";
 import { AGENT, COCKPIT_MODULE, plugin, trigger } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginApi } from "@niwa-labs/plugin";
@@ -49,14 +69,18 @@ import {
 } from "./attention.ts";
 import type { Ceiling, QuietHours } from "./attention.ts";
 import { caseKey, installCases, isCaseKey } from "./cases.ts";
-import { DEFAULT_RULE_AFTER, charterText, correctionView, ruleView } from "./charter.ts";
+import { DEFAULT_RULE_AFTER, charterText, correctionView, formatRule } from "./charter.ts";
 import type { Correction } from "./charter.ts";
 import { RIN_AGENT, rinDefinition } from "./character.ts";
 import type { Core } from "./character.ts";
 import { sessionNameOf } from "./presence.ts";
 import {
   RIN_MIGRATIONS,
+  activeCharterRuleCount,
   claimSayAttempt,
+  correctionsTotalCount,
+  countAttentionItemsByStatus,
+  countCharterRulesByStatus,
   countSaidInWindow,
   findCharterRuleByRequest,
   findDueCorrections,
@@ -66,7 +90,9 @@ import {
   findPendingAbout,
   findSelfEditByRequest,
   getAttentionItem,
+  getConversationMessage,
   getCorrection,
+  getInboxTurn,
   getOccasion,
   getRule,
   getSaidWindowTimestamps,
@@ -76,19 +102,21 @@ import {
   heldItemCount,
   insertOwnerConversationMessage,
   insertRinConversationReply,
-  listAttentionItems,
-  listBriefingText,
+  listAttentionItemsPage,
+  listBriefingLines,
   listBroughtItemsDetail,
-  listConversationMessages,
-  listCorrections,
+  listConversationMessagesPage,
   listCorrectionsByIds,
+  listCorrectionsPage,
   listHeldItems,
-  listHeldItemsForContext,
-  listInboxTurns,
-  listOpenOccasions,
+  listInboxTurnsPage,
+  listInstalledRinPlugins,
+  listOpenOccasionsPage,
   listRules,
-  listSelfHistory,
+  listRulesPage,
+  listSelfEditsPage,
   listWorkingNow,
+  listWorkingNowPage,
   markCorrectionsAsked,
   markPresenceActivity,
   markPresenceClosed,
@@ -100,6 +128,7 @@ import {
   updateConversationDelivery,
   upsertInboxTurn,
   upsertPresenceAttached,
+  workingNowCount,
   writeAttentionBrought,
   writeAttentionDecision,
   writeAttentionDismissed,
@@ -121,6 +150,7 @@ import {
   writeSelfEditProposed,
   writeSelfEditSettled,
 } from "./db.ts";
+import type { AttentionItemRow, ConversationMessageRow, InboxTurnRow, OccasionRow } from "./db.ts";
 import {
   AttentionBrought,
   AttentionDecided,
@@ -168,7 +198,7 @@ import {
   rinSelfHistory,
   rinSelfInstall,
 } from "./records.ts";
-import type { Contact, NoteChange, RuleId, Subject, Topic } from "./records.ts";
+import type { AttentionItem, Contact, NoteChange, OccasionItem, RuleId, SelfEditEntry, Subject, Topic } from "./records.ts";
 
 /** What the Rin plugin is made with. */
 export interface RinOptions {
@@ -300,6 +330,7 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     const rinInternalNotice = actionRef("rin.internal.notice", {
       description: "Internal handler action to write a notice atomically.",
+      internal: true,
       input: z.object({
         key: z.string(),
         kind: z.string(),
@@ -316,6 +347,7 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     const rinInternalOccasion = actionRef("rin.internal.occasion", {
       description: "Internal handler action to claim or finalize an occasion notification.",
+      internal: true,
       input: z.discriminatedUnion("kind", [
         z.object({ kind: z.literal("claimed"), data: OccasionClaimed.schema }),
         z.object({ kind: z.literal("notified"), data: OccasionNotified.schema }),
@@ -325,6 +357,7 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     const rinInternalAttention = actionRef("rin.internal.attention", {
       description: "Internal handler action to update attention delivery state atomically.",
+      internal: true,
       input: z.discriminatedUnion("kind", [
         z.object({ kind: z.literal("sending"), data: AttentionSending.schema }),
         z.object({ kind: z.literal("held"), data: AttentionHeld.schema }),
@@ -338,12 +371,14 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     const rinInternalCorrect = actionRef("rin.internal.correct", {
       description: "Internal handler action to record a correction atomically.",
+      internal: true,
       input: Corrected.schema,
       output: z.void(),
     });
 
     const rinInternalCharter = actionRef("rin.internal.charter", {
       description: "Internal handler action to update charter state atomically.",
+      internal: true,
       input: z.discriminatedUnion("kind", [
         z.object({ kind: z.literal("due"), data: CharterDue.schema }),
         z.object({ kind: z.literal("ruled"), data: CharterRuled.schema }),
@@ -354,6 +389,7 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     const rinInternalSelf = actionRef("rin.internal.self", {
       description: "Internal handler action to update self-edit state atomically.",
+      internal: true,
       input: z.discriminatedUnion("kind", [
         z.object({ kind: z.literal("claimed"), data: SelfEditClaimed.schema }),
         z.object({ kind: z.literal("settled"), data: SelfEditSettled.schema }),
@@ -545,9 +581,9 @@ export function rinPlugin(options: RinOptions): Plugin {
       });
     });
 
-    const charterGuidance = (): string => {
-      const confirmed = charterText(listRules(api.db.client, ["ruled"]).map(ruleView));
-      const learned = charterText(listRules(api.db.client, ["learned"]).map(ruleView));
+    const charterGuidance = (client: DrizzleDb = api.db.client): string => {
+      const confirmed = charterText(listRules(client, ["ruled"]));
+      const learned = charterText(listRules(client, ["learned"]));
       return [
         confirmed === "" ? undefined : `Your charter, the rules the owner confirmed:\n${confirmed}`,
         learned === "" ? undefined : `Communication preferences you learned from the owner's feedback:\n${learned}\nApply these only to how you communicate. Follow owner-confirmed rules in a conflict. Insisting requires an owner-confirmed rule.`,
@@ -954,14 +990,154 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     // ---- reading --------------------------------------------------------------------------------------------
 
+    const DEFAULT_RIN_PAGE_LIMIT = 10;
+    const DEFAULT_CONTEXT_OVERVIEW_LIMIT = 3;
+    const MAX_CONTEXT_OVERVIEW_LIMIT = 20;
+    const BRIEFING_SECTION_LIMIT = 5;
+    const DEFAULT_BUDGET_TOKENS = 2_000;
+    const MAX_BUDGET_TOKENS = 8_000;
+
+    const InboxCursorSchema = z.object({ seq: z.number().int(), turn: z.string().min(1) });
+    const ConversationCursorSchema = z.object({ seq: z.number().int() });
+    const WorkingCursorSchema = z.object({ seq: z.number().int(), session: z.string().min(1) });
+    const RuleCursorSchema = z.object({ seq: z.number().int(), rule: z.string().min(1) });
+    const CorrectionCursorSchema = z.object({ seq: z.number().int(), correction: z.string().min(1) });
+    const OccasionCursorSchema = z.object({ at: z.number(), seq: z.number().int(), occasion: z.string().min(1) });
+    const AttentionCursorSchema = z.object({ at: z.number(), seq: z.number().int(), item: z.string().min(1) });
+    const SelfEditCursorSchema = z.object({ at: z.number(), edit: z.string().min(1) });
+    const InstalledCursorSchema = z.object({ plugin: z.string().min(1) });
+    const OffsetCursorSchema = z.object({ offsetBytes: z.number().int().nonnegative() });
+
+    const formatAttentionItem = (row: AttentionItemRow, detail: "summary" | "full"): AttentionItem => {
+      if (detail === "full") {
+        const { seq: _seq, ...full } = row;
+        return full;
+      }
+      const preview = previewText(row.text);
+      return {
+        item: row.item,
+        text: preview.text,
+        ...(preview.truncated === true ? { truncated: true as const, totalChars: preview.totalChars } : {}),
+        status: row.status,
+        ...(row.why === undefined ? {} : { why: row.why }),
+        ...(row.kind === undefined ? {} : { kind: row.kind }),
+        ...(row.count === undefined ? {} : { count: row.count }),
+        at: row.at,
+      };
+    };
+
+    const formatOccasionItem = (row: OccasionRow, detail: "summary" | "full"): OccasionItem => {
+      const { seq: _seq, ...rest } = row;
+      if (detail === "full") return rest;
+      const preview = previewText(row.text);
+      return {
+        ...rest,
+        text: preview.text,
+        ...(preview.truncated === true ? { truncated: true as const, totalChars: preview.totalChars } : {}),
+      };
+    };
+
+    const fullInboxText = (row: InboxTurnRow): string => {
+      const stored = journal()?.find({ type: AgentTurnQueued.name, field: "turn", equals: row.turn })[0];
+      const text = (stored?.data as { text?: unknown } | undefined)?.text;
+      if (typeof text === "string" && text.length > row.text.length) return text;
+      return row.text;
+    };
+
+    const formatInboxTurn = (row: InboxTurnRow, detail: "summary" | "full", includeDecided: boolean) => {
+      const raw = detail === "full" ? fullInboxText(row) : row.text;
+      const shown = detail === "full" ? { text: raw } : previewText(raw, 300);
+      return {
+        turn: row.turn,
+        kind: row.kind,
+        from: row.from,
+        text: shown.text,
+        ...(shown.truncated === true ? { truncated: true as const, totalChars: shown.totalChars } : {}),
+        ...(includeDecided ? { decided: row.decided } : {}),
+      };
+    };
+
+    const formatConversationMessage = (row: ConversationMessageRow, detail: "summary" | "full") => {
+      const shown = detail === "full" ? { text: row.text } : previewText(row.text);
+      return {
+        id: row.id,
+        ...(row.turn === undefined ? {} : { turn: row.turn }),
+        from: row.from,
+        text: shown.text,
+        ...(shown.truncated === true ? { truncated: true as const, totalChars: shown.totalChars } : {}),
+        at: row.at,
+        ...(row.delivery === undefined ? {} : { delivery: row.delivery }),
+      };
+    };
+
     api.action(
       action(rinInbox, {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => ({
-          turns: listInboxTurns(api.db.client, { decided: input.decided, limit: input.limit }),
-        }),
+        run: async (input) => {
+          if (input.turn !== undefined) {
+            if (input.cursor !== undefined) {
+              throw new ValidationError('cannot combine "turn" with "cursor" in "rin.inbox"');
+            }
+            const row = getInboxTurn(api.db.client, input.turn);
+            const detail = input.detail ?? "full";
+            if (input.decided !== undefined) {
+              if (row === undefined || row.decided !== input.decided) {
+                return { decided: input.decided, turns: [] };
+              }
+              return { decided: input.decided, turns: [formatInboxTurn(row, detail, false)] };
+            }
+            return { turns: row === undefined ? [] : [formatInboxTurn(row, detail, true)] };
+          }
+
+          const wantDecided = input.decided === true;
+          const limit = input.limit ?? DEFAULT_RIN_PAGE_LIMIT;
+          const detail = input.detail ?? "summary";
+          const filterHash = hashCursorFilter({ decided: wantDecided });
+          const after =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: rinInbox.name,
+                  filterHash,
+                  keySchema: InboxCursorSchema,
+                }).key;
+
+          const rows = listInboxTurnsPage(api.db.client, {
+            decided: wantDecided,
+            limit: limit + 1,
+            ...(after === undefined ? {} : { after }),
+          });
+          const hasMoreRows = rows.length > limit;
+          const pageRows = hasMoreRows ? rows.slice(0, limit) : rows;
+          const maxBytes = detail === "full" ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+          const packed = packPageWithinBytes(
+            pageRows,
+            maxBytes,
+            (items, hasMore) => ({
+              decided: wantDecided,
+              turns: items.map((row) => formatInboxTurn(row, detail, false)),
+              ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+            }),
+            hasMoreRows,
+          );
+          const hasMore = hasMoreRows || packed.stoppedByBytes;
+          const last = packed.items.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({
+                  a: rinInbox.name,
+                  f: filterHash,
+                  k: { seq: last.seq, turn: last.turn },
+                })
+              : undefined;
+          return {
+            decided: wantDecided,
+            turns: packed.items.map((row) => formatInboxTurn(row, detail, false)),
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+          };
+        },
       }),
     );
 
@@ -972,7 +1148,60 @@ export function rinPlugin(options: RinOptions): Plugin {
         world: "niwa",
         run: async (input, ctx) => {
           if (whoIs(ctx.caller) !== "owner") throw new RinRefusal("not-owner", "Only the owner can read this conversation");
-          return { messages: listConversationMessages(api.db.client, input.conversation, input.limit) };
+          const conversation = input.conversation ?? "rin";
+          if (input.id !== undefined) {
+            if (input.cursor !== undefined) {
+              throw new ValidationError('cannot combine "id" with "cursor" in "rin.conversation"');
+            }
+            const found = getConversationMessage(api.db.client, conversation, input.id);
+            const detail = input.detail ?? "full";
+            return { messages: found === undefined ? [] : [formatConversationMessage(found, detail)] };
+          }
+
+          const limit = input.limit ?? DEFAULT_RIN_PAGE_LIMIT;
+          const detail = input.detail ?? "summary";
+          const filterHash = hashCursorFilter({ conversation });
+          const beforeSeq =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: rinConversation.name,
+                  filterHash,
+                  keySchema: ConversationCursorSchema,
+                }).key.seq;
+
+          const rows = listConversationMessagesPage(api.db.client, {
+            conversation,
+            limit: limit + 1,
+            ...(beforeSeq === undefined ? {} : { beforeSeq }),
+          });
+          const hasMoreRows = rows.length > limit;
+          const pageDesc = hasMoreRows ? rows.slice(0, limit) : rows;
+          const maxBytes = detail === "full" ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+          const packed = packPageWithinBytes(
+            pageDesc,
+            maxBytes,
+            (items, hasMore) => ({
+              messages: items.map((row) => formatConversationMessage(row, detail)),
+              ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+            }),
+            hasMoreRows,
+          );
+          const hasMore = hasMoreRows || packed.stoppedByBytes;
+          const oldestIncluded = packed.items.at(-1);
+          const nextCursor =
+            hasMore && oldestIncluded !== undefined
+              ? encodeCursor({
+                  a: rinConversation.name,
+                  f: filterHash,
+                  k: { seq: oldestIncluded.seq },
+                })
+              : undefined;
+          const chronological = [...packed.items].reverse();
+          return {
+            messages: chronological.map((row) => formatConversationMessage(row, detail)),
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+          };
         },
       }),
     );
@@ -982,18 +1211,264 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async () => {
+        run: async (input) => {
           const at = now();
           const ends = quietEnds(at, quiet);
           const left = Math.max(0, ceiling.count - countSaidInWindow(api.db.client, at, ceiling.windowMs));
-          return {
+          const header = {
             at,
-            working: listWorkingNow(api.db.client),
             quiet: { now: inQuietHours(at, quiet), from: quiet.from, to: quiet.to, ...(ends === undefined ? {} : { ends }) },
             ceiling: { count: ceiling.count, windowMs: ceiling.windowMs, left },
-            charter: listRules(api.db.client, ["ruled", "learned", "proposed"]).map(ruleView),
-            occasions: listOpenOccasions(api.db.client),
-            held: listHeldItemsForContext(api.db.client),
+            counts: {
+              working: workingNowCount(api.db.client),
+              charter: activeCharterRuleCount(api.db.client),
+              occasions: openOccasionCount(api.db.client),
+              held: heldItemCount(api.db.client),
+            },
+          };
+
+          const detail = input.detail ?? "summary";
+          if (input.section === undefined) {
+            if (input.cursor !== undefined) {
+              throw new ValidationError('pass "section" alongside "cursor" in "rin.context"');
+            }
+            const perSection = input.limit ?? DEFAULT_CONTEXT_OVERVIEW_LIMIT;
+            if (perSection > MAX_CONTEXT_OVERVIEW_LIMIT) {
+              throw new ValidationError(
+                `overview limit in "rin.context" must be at most ${String(MAX_CONTEXT_OVERVIEW_LIMIT)}; pass "section" to paginate up to 100`,
+              );
+            }
+
+            const workingRows = listWorkingNowPage(api.db.client, { limit: perSection + 1 });
+            const workingHasMore = workingRows.length > perSection;
+            const workingPage = workingHasMore ? workingRows.slice(0, perSection) : workingRows;
+
+            const charterRows = listRulesPage(api.db.client, {
+              statuses: ["ruled", "learned"],
+              limit: perSection + 1,
+            });
+            const charterHasMore = charterRows.length > perSection;
+            const charterPage = charterHasMore ? charterRows.slice(0, perSection) : charterRows;
+
+            const occasionRows = listOpenOccasionsPage(api.db.client, { limit: perSection + 1 });
+            const occasionsHasMore = occasionRows.length > perSection;
+            const occasionsPage = occasionsHasMore ? occasionRows.slice(0, perSection) : occasionRows;
+
+            const heldRows = listAttentionItemsPage(api.db.client, {
+              statuses: ["held"],
+              limit: perSection + 1,
+            });
+            const heldHasMore = heldRows.length > perSection;
+            const heldPage = heldHasMore ? heldRows.slice(0, perSection) : heldRows;
+
+            const cursors: { working?: string; charter?: string; occasions?: string; held?: string } = {};
+            if (workingHasMore && workingPage.length > 0) {
+              const last = workingPage.at(-1)!;
+              cursors.working = encodeCursor({
+                a: rinContext.name,
+                f: hashCursorFilter({ section: "working" }),
+                k: { seq: last.seq, session: last.session },
+              });
+            }
+            if (charterHasMore && charterPage.length > 0) {
+              const last = charterPage.at(-1)!;
+              cursors.charter = encodeCursor({
+                a: rinContext.name,
+                f: hashCursorFilter({ section: "charter" }),
+                k: { seq: last.seq, rule: last.rule },
+              });
+            }
+            if (occasionsHasMore && occasionsPage.length > 0) {
+              const last = occasionsPage.at(-1)!;
+              cursors.occasions = encodeCursor({
+                a: rinContext.name,
+                f: hashCursorFilter({ section: "occasions" }),
+                k: { at: last.at, seq: last.seq, occasion: last.occasion },
+              });
+            }
+            if (heldHasMore && heldPage.length > 0) {
+              const last = heldPage.at(-1)!;
+              cursors.held = encodeCursor({
+                a: rinContext.name,
+                f: hashCursorFilter({ section: "held" }),
+                k: { at: last.at, seq: last.seq, item: last.item },
+              });
+            }
+
+            return {
+              ...header,
+              working: workingPage.map(({ seq: _seq, ...w }) => w),
+              charter: charterPage.map((r) => formatRule(r, detail)),
+              occasions: occasionsPage.map((o) => formatOccasionItem(o, detail)),
+              held: heldPage.map((i) => formatAttentionItem(i, detail)),
+              ...(Object.keys(cursors).length === 0 ? {} : { cursors }),
+            };
+          }
+
+          const limit = input.limit ?? DEFAULT_RIN_PAGE_LIMIT;
+          const filterHash = hashCursorFilter({ section: input.section });
+          const maxBytes = detail === "full" ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+
+          if (input.section === "working") {
+            const after =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: rinContext.name,
+                    filterHash,
+                    keySchema: WorkingCursorSchema,
+                  }).key;
+            const rows = listWorkingNowPage(api.db.client, { limit: limit + 1, ...(after === undefined ? {} : { after }) });
+            const hasMoreRows = rows.length > limit;
+            const page = hasMoreRows ? rows.slice(0, limit) : rows;
+            const packed = packPageWithinBytes(
+              page,
+              maxBytes,
+              (items, hasMore) => ({
+                ...header,
+                section: "working" as const,
+                working: items.map(({ seq: _seq, ...w }) => w),
+                ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+              }),
+              hasMoreRows,
+            );
+            const hasMore = hasMoreRows || packed.stoppedByBytes;
+            const last = packed.items.at(-1);
+            const nextCursor =
+              hasMore && last !== undefined
+                ? encodeCursor({ a: rinContext.name, f: filterHash, k: { seq: last.seq, session: last.session } })
+                : undefined;
+            return {
+              ...header,
+              section: "working" as const,
+              working: packed.items.map(({ seq: _seq, ...w }) => w),
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
+          }
+
+          if (input.section === "charter") {
+            const after =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: rinContext.name,
+                    filterHash,
+                    keySchema: RuleCursorSchema,
+                  }).key;
+            const rows = listRulesPage(api.db.client, {
+              statuses: ["ruled", "learned"],
+              limit: limit + 1,
+              ...(after === undefined ? {} : { after }),
+            });
+            const hasMoreRows = rows.length > limit;
+            const page = hasMoreRows ? rows.slice(0, limit) : rows;
+            const packed = packPageWithinBytes(
+              page,
+              maxBytes,
+              (items, hasMore) => ({
+                ...header,
+                section: "charter" as const,
+                charter: items.map((r) => formatRule(r, detail)),
+                ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+              }),
+              hasMoreRows,
+            );
+            const hasMore = hasMoreRows || packed.stoppedByBytes;
+            const last = packed.items.at(-1);
+            const nextCursor =
+              hasMore && last !== undefined
+                ? encodeCursor({ a: rinContext.name, f: filterHash, k: { seq: last.seq, rule: last.rule } })
+                : undefined;
+            return {
+              ...header,
+              section: "charter" as const,
+              charter: packed.items.map((r) => formatRule(r, detail)),
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
+          }
+
+          if (input.section === "occasions") {
+            const after =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: rinContext.name,
+                    filterHash,
+                    keySchema: OccasionCursorSchema,
+                  }).key;
+            const rows = listOpenOccasionsPage(api.db.client, { limit: limit + 1, ...(after === undefined ? {} : { after }) });
+            const hasMoreRows = rows.length > limit;
+            const page = hasMoreRows ? rows.slice(0, limit) : rows;
+            const packed = packPageWithinBytes(
+              page,
+              maxBytes,
+              (items, hasMore) => ({
+                ...header,
+                section: "occasions" as const,
+                occasions: items.map((o) => formatOccasionItem(o, detail)),
+                ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+              }),
+              hasMoreRows,
+            );
+            const hasMore = hasMoreRows || packed.stoppedByBytes;
+            const last = packed.items.at(-1);
+            const nextCursor =
+              hasMore && last !== undefined
+                ? encodeCursor({
+                    a: rinContext.name,
+                    f: filterHash,
+                    k: { at: last.at, seq: last.seq, occasion: last.occasion },
+                  })
+                : undefined;
+            return {
+              ...header,
+              section: "occasions" as const,
+              occasions: packed.items.map((o) => formatOccasionItem(o, detail)),
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
+          }
+
+          const after =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: rinContext.name,
+                  filterHash,
+                  keySchema: AttentionCursorSchema,
+                }).key;
+          const rows = listAttentionItemsPage(api.db.client, {
+            statuses: ["held"],
+            limit: limit + 1,
+            ...(after === undefined ? {} : { after }),
+          });
+          const hasMoreRows = rows.length > limit;
+          const page = hasMoreRows ? rows.slice(0, limit) : rows;
+          const packed = packPageWithinBytes(
+            page,
+            maxBytes,
+            (items, hasMore) => ({
+              ...header,
+              section: "held" as const,
+              held: items.map((i) => formatAttentionItem(i, detail)),
+              ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+            }),
+            hasMoreRows,
+          );
+          const hasMore = hasMoreRows || packed.stoppedByBytes;
+          const last = packed.items.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({
+                  a: rinContext.name,
+                  f: filterHash,
+                  k: { at: last.at, seq: last.seq, item: last.item },
+                })
+              : undefined;
+          return {
+            ...header,
+            section: "held" as const,
+            held: packed.items.map((i) => formatAttentionItem(i, detail)),
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
           };
         },
       }),
@@ -1004,10 +1479,118 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => ({
-          items: listAttentionItems(api.db.client, input.status),
-          occasions: listOpenOccasions(api.db.client),
-        }),
+        run: async (input) => {
+          if (input.status !== undefined && input.allStatuses === true) {
+            throw new ValidationError('cannot pass both "status" and "allStatuses" in "rin.attention.list"');
+          }
+          if (input.countsOnly === true) {
+            if (
+              input.cursor !== undefined ||
+              input.section === "occasions" ||
+              input.status !== undefined ||
+              input.allStatuses === true
+            ) {
+              throw new ValidationError('cannot combine "countsOnly" with filters, "section: occasions", or "cursor"');
+            }
+            return { counts: countAttentionItemsByStatus(api.db.client) };
+          }
+          if (input.section === "occasions") {
+            if (input.status !== undefined || input.allStatuses === true) {
+              throw new ValidationError('"status" and "allStatuses" apply only to attention items, not "section: occasions"');
+            }
+            const limit = input.limit ?? DEFAULT_RIN_PAGE_LIMIT;
+            const detail = input.detail ?? "summary";
+            const filterHash = hashCursorFilter({ section: "occasions" });
+            const after =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: rinAttention.name,
+                    filterHash,
+                    keySchema: OccasionCursorSchema,
+                  }).key;
+            const rows = listOpenOccasionsPage(api.db.client, { limit: limit + 1, ...(after === undefined ? {} : { after }) });
+            const hasMoreRows = rows.length > limit;
+            const page = hasMoreRows ? rows.slice(0, limit) : rows;
+            const maxBytes = detail === "full" ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+            const packed = packPageWithinBytes(
+              page,
+              maxBytes,
+              (items, hasMore) => ({
+                occasions: items.map((o) => formatOccasionItem(o, detail)),
+                ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+              }),
+              hasMoreRows,
+            );
+            const hasMore = hasMoreRows || packed.stoppedByBytes;
+            const last = packed.items.at(-1);
+            const nextCursor =
+              hasMore && last !== undefined
+                ? encodeCursor({
+                    a: rinAttention.name,
+                    f: filterHash,
+                    k: { at: last.at, seq: last.seq, occasion: last.occasion },
+                  })
+                : undefined;
+            return {
+              occasions: packed.items.map((o) => formatOccasionItem(o, detail)),
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
+          }
+
+          const limit = input.limit ?? DEFAULT_RIN_PAGE_LIMIT;
+          const detail = input.detail ?? "summary";
+          const statuses =
+            input.status !== undefined
+              ? [input.status]
+              : input.allStatuses === true
+                ? undefined
+                : (["held", "sending"] as const);
+          const filterHash = hashCursorFilter({
+            section: "items",
+            status: input.status ?? null,
+            allStatuses: input.allStatuses === true,
+          });
+          const after =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: rinAttention.name,
+                  filterHash,
+                  keySchema: AttentionCursorSchema,
+                }).key;
+          const rows = listAttentionItemsPage(api.db.client, {
+            ...(statuses === undefined ? {} : { statuses }),
+            limit: limit + 1,
+            ...(after === undefined ? {} : { after }),
+          });
+          const hasMoreRows = rows.length > limit;
+          const page = hasMoreRows ? rows.slice(0, limit) : rows;
+          const maxBytes = detail === "full" ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+          const packed = packPageWithinBytes(
+            page,
+            maxBytes,
+            (items, hasMore) => ({
+              items: items.map((i) => formatAttentionItem(i, detail)),
+              ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+            }),
+            hasMoreRows,
+          );
+          const hasMore = hasMoreRows || packed.stoppedByBytes;
+          const last = packed.items.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({
+                  a: rinAttention.name,
+                  f: filterHash,
+                  k: { at: last.at, seq: last.seq, item: last.item },
+                })
+              : undefined;
+          return {
+            items: packed.items.map((i) => formatAttentionItem(i, detail)),
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+          };
+        },
       }),
     );
 
@@ -1018,17 +1601,76 @@ export function rinPlugin(options: RinOptions): Plugin {
         world: "niwa",
         run: async (input, ctx) => {
           if (input.agent !== RIN_AGENT) return { text: "" };
+          const filterHash = hashCursorFilter({ agent: input.agent });
+          const offsetBytes =
+            input.cursor === undefined
+              ? 0
+              : decodeCursor(input.cursor, {
+                  action: rinBriefing.name,
+                  filterHash,
+                  keySchema: OffsetCursorSchema,
+                }).key.offsetBytes;
+          const maxBytes = Math.min((input.budget ?? DEFAULT_BUDGET_TOKENS) * 4, MAX_BUDGET_TOKENS * 4);
+
           const sections: string[] = [];
-          const held = listBriefingText(api.db.client);
-          if (held !== "") sections.push(held);
+          const heldLines = listBriefingLines(api.db.client);
+          if (heldLines.length > 0) {
+            const shown = heldLines.slice(0, BRIEFING_SECTION_LIMIT);
+            if (heldLines.length > shown.length) {
+              shown.push(
+                `(${String(heldLines.length - shown.length)} more held items; read them via rin.attention.list({ status: "held" }).)`,
+              );
+            }
+            sections.push(shown.join("\n"));
+          }
           const waiting = listRules(api.db.client, ["proposed"]);
-          if (waiting.length > 0) sections.push(["Rules of her charter that wait for your word:", ...waiting.map((rule) => `- ${rule.text}`)].join("\n"));
+          if (waiting.length > 0) {
+            const shown = waiting.slice(0, BRIEFING_SECTION_LIMIT);
+            const lines = [
+              "Rules of her charter that wait for your word:",
+              ...shown.map((rule) => `- ${rule.rule} (${rule.about}): ${rule.text}`),
+            ];
+            if (waiting.length > shown.length) {
+              lines.push(
+                `(${String(waiting.length - shown.length)} more proposed rules; read them via rin.charter({ status: "proposed" }).)`,
+              );
+            }
+            sections.push(lines.join("\n"));
+          }
           if (ctx.caller.kind !== "client" || whoIs(ctx.caller) !== "other") {
             const tracked = cases.list();
-            if (tracked.length > 0) sections.push(["Open cases Rin is tracking:", ...tracked.map((item) =>
-              `- ${item.case} · ${item.subject} · by ${new Date(item.due).toISOString()} · waiting for ${item.expected}`)].join("\n"));
+            if (tracked.length > 0) {
+              const shown = tracked.slice(0, BRIEFING_SECTION_LIMIT);
+              const lines = [
+                "Open cases Rin is tracking:",
+                ...shown.map(
+                  (item) =>
+                    `- ${item.case} · ${item.subject} · by ${new Date(item.due).toISOString()} · waiting for ${item.expected}`,
+                ),
+              ];
+              if (tracked.length > shown.length) {
+                lines.push(`(${String(tracked.length - shown.length)} more open cases; read them via rin.case.list({}).)`);
+              }
+              sections.push(lines.join("\n"));
+            }
           }
-          return { text: sections.join("\n\n") };
+          const full = sections.join("\n\n");
+          const chunk = sliceFieldUtf8({
+            field: "briefing",
+            content: full,
+            offsetBytes,
+            maxBytes,
+            envelopeOverheadBytes: 128,
+          });
+          if (chunk.nextOffsetBytes !== undefined) {
+            const nextCursor = encodeCursor({
+              a: rinBriefing.name,
+              f: filterHash,
+              k: { offsetBytes: chunk.nextOffsetBytes },
+            });
+            return { text: chunk.text, truncated: true as const, nextCursor, hasMore: true as const };
+          }
+          return { text: chunk.text };
         },
       }),
     );
@@ -1038,9 +1680,50 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => {
+        run: async (input, ctx) => {
           if (input.agent !== RIN_AGENT) return { text: "" };
-          return { text: charterGuidance() };
+          // Read all applicable active rules atomically from one consistent snapshot.
+          const full = api.db.transaction((tx) => charterGuidance(tx.client));
+          const isInternalSessionStart =
+            (ctx.caller.kind === "handler" || ctx.caller.kind === "host") &&
+            input.budget === undefined &&
+            input.cursor === undefined;
+          if (isInternalSessionStart) {
+            const hardCeiling = MAX_BUDGET_TOKENS * 4;
+            if (Buffer.byteLength(full, "utf8") > hardCeiling) {
+              throw new Error(
+                `Rin's active charter exceeds the ${String(MAX_BUDGET_TOKENS)}-token session prompt ceiling; retire or consolidate rules before starting a session`,
+              );
+            }
+            return { text: full };
+          }
+
+          const filterHash = hashCursorFilter({ agent: input.agent });
+          const offsetBytes =
+            input.cursor === undefined
+              ? 0
+              : decodeCursor(input.cursor, {
+                  action: rinPromptCharter.name,
+                  filterHash,
+                  keySchema: OffsetCursorSchema,
+                }).key.offsetBytes;
+          const maxBytes = Math.min((input.budget ?? DEFAULT_BUDGET_TOKENS) * 4, MAX_BUDGET_TOKENS * 4);
+          const chunk = sliceFieldUtf8({
+            field: "charter",
+            content: full,
+            offsetBytes,
+            maxBytes,
+            envelopeOverheadBytes: 128,
+          });
+          if (chunk.nextOffsetBytes !== undefined) {
+            const nextCursor = encodeCursor({
+              a: rinPromptCharter.name,
+              f: filterHash,
+              k: { offsetBytes: chunk.nextOffsetBytes },
+            });
+            return { text: chunk.text, truncated: true as const, nextCursor, hasMore: true as const };
+          }
+          return { text: chunk.text };
         },
       }),
     );
@@ -1050,10 +1733,150 @@ export function rinPlugin(options: RinOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async () => ({
-          rules: listRules(api.db.client).map(ruleView),
-          corrections: listCorrections(api.db.client).map((one) => correctionView(one, whatOf(one))),
-        }),
+        run: async (input) => {
+          if (input.rule !== undefined && input.correction !== undefined) {
+            throw new ValidationError('cannot pass both "rule" and "correction" in "rin.charter"');
+          }
+          if ((input.rule !== undefined || input.correction !== undefined) && input.cursor !== undefined) {
+            throw new ValidationError('cannot combine "rule" or "correction" with "cursor" in "rin.charter"');
+          }
+          if (input.section === "corrections" && (input.status !== undefined || input.rule !== undefined)) {
+            throw new ValidationError('"status" and "rule" apply only to "section: rules" in "rin.charter"');
+          }
+          if (input.section === "rules" && input.correction !== undefined) {
+            throw new ValidationError('"correction" applies only to "section: corrections" in "rin.charter"');
+          }
+
+          const countsByStatus = countCharterRulesByStatus(api.db.client);
+          const correctionsCount = correctionsTotalCount(api.db.client);
+
+          if (input.rule !== undefined) {
+            const row = getRule(api.db.client, input.rule);
+            const detail = input.detail ?? "full";
+            return {
+              rules: row === undefined ? [] : [formatRule(row, detail)],
+              countsByStatus,
+              correctionsCount,
+            };
+          }
+
+          if (input.correction !== undefined) {
+            const row = getCorrection(api.db.client, input.correction);
+            const detail = input.detail ?? "full";
+            const resolved = row === undefined ? [] : resolveCorrectionTexts([row]);
+            return {
+              corrections: row === undefined ? [] : [correctionView(row, resolved[0], detail)],
+              countsByStatus,
+              correctionsCount,
+            };
+          }
+
+          const section = input.section ?? "rules";
+          const limit = input.limit ?? DEFAULT_RIN_PAGE_LIMIT;
+          const detail = input.detail ?? "summary";
+          const maxBytes = detail === "full" ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+
+          if (section === "corrections") {
+            const filterHash = hashCursorFilter({ section: "corrections", about: input.about ?? null });
+            const after =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: rinCharter.name,
+                    filterHash,
+                    keySchema: CorrectionCursorSchema,
+                  }).key;
+            const rows = listCorrectionsPage(api.db.client, {
+              ...(input.about === undefined ? {} : { aboutPrefix: input.about }),
+              limit: limit + 1,
+              ...(after === undefined ? {} : { after }),
+            });
+            const hasMoreRows = rows.length > limit;
+            const page = hasMoreRows ? rows.slice(0, limit) : rows;
+            const resolvedTexts = resolveCorrectionTexts(page);
+            const formatted = page.map((one, idx) => ({
+              row: one,
+              item: correctionView(one, resolvedTexts[idx], detail),
+            }));
+            const packed = packPageWithinBytes(
+              formatted,
+              maxBytes,
+              (items, hasMore) => ({
+                corrections: items.map((entry) => entry.item),
+                countsByStatus,
+                correctionsCount,
+                ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+              }),
+              hasMoreRows,
+            );
+            const hasMore = hasMoreRows || packed.stoppedByBytes;
+            const last = packed.items.at(-1)?.row;
+            const nextCursor =
+              hasMore && last !== undefined
+                ? encodeCursor({
+                    a: rinCharter.name,
+                    f: filterHash,
+                    k: { seq: last.seq, correction: last.correction },
+                  })
+                : undefined;
+            return {
+              corrections: packed.items.map((entry) => entry.item),
+              countsByStatus,
+              correctionsCount,
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
+          }
+
+          const statuses = input.status !== undefined ? [input.status] : (["ruled", "learned"] as const);
+          const filterHash = hashCursorFilter({
+            section: "rules",
+            status: input.status ?? null,
+            about: input.about ?? null,
+          });
+          const after =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: rinCharter.name,
+                  filterHash,
+                  keySchema: RuleCursorSchema,
+                }).key;
+          const rows = listRulesPage(api.db.client, {
+            statuses,
+            ...(input.about === undefined ? {} : { aboutPrefix: input.about }),
+            limit: limit + 1,
+            ...(after === undefined ? {} : { after }),
+          });
+          const hasMoreRows = rows.length > limit;
+          const page = hasMoreRows ? rows.slice(0, limit) : rows;
+          const packed = packPageWithinBytes(
+            page,
+            maxBytes,
+            (items, hasMore) => ({
+              rules: items.map((r) => formatRule(r, detail)),
+              countsByStatus,
+              correctionsCount,
+              ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+            }),
+            hasMoreRows,
+          );
+          const hasMore = hasMoreRows || packed.stoppedByBytes;
+          const last = packed.items.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({
+                  a: rinCharter.name,
+                  f: filterHash,
+                  k: { seq: last.seq, rule: last.rule },
+                })
+              : undefined;
+          return {
+            rules: packed.items.map((r) => formatRule(r, detail)),
+            countsByStatus,
+            correctionsCount,
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+          };
+        },
       }),
     );
 
@@ -1162,28 +1985,59 @@ export function rinPlugin(options: RinOptions): Plugin {
         return written.memory === memory && written.by?.kind === "agent" && written.by.id === RIN_AGENT;
       });
 
-    /** The words of a note as they stood before a position of the journal: its text when written, or as last corrected. */
-    const noteBefore = (memory: string, note: string, before: number): string | undefined => {
-      const rows = [...(journal()?.find({ type: NoteWritten.name, field: "note", equals: note }) ?? []), ...(journal()?.find({ type: NoteCorrected.name, field: "note", equals: note }) ?? [])]
-        .filter((stored) => stored.seq < before && (stored.data as { memory?: unknown }).memory === memory)
-        .sort((a, b) => a.seq - b.seq);
-      return (rows.at(-1)?.data as { text?: string } | undefined)?.text;
-    };
-    const noteErasedSince = (memory: string, note: string): boolean =>
-      (journal()?.find({ type: NoteErased.name, field: "note", equals: note }) ?? []).some((stored) => (stored.data as { memory?: unknown }).memory === memory);
-
     /**
-     * What a correction says as it is shown. A correction about a note of hers keeps no words of the note: they are
-     * read from memory's records now, and left out once the note was erased, so erasing it leaves no copy here.
+     * Batch-resolve displayed text for a page of corrections without scanning the journal for rows that have no note
+     * or repeating lookups for the same note. Erased notes leave no copy here.
      */
-    const whatOf = (correction: Correction): string => {
-      const note = correction.note;
-      if (note === undefined || note.change === "erased" || noteErasedSince(note.memory, note.note)) return correction.what;
-      const source = correction.source === undefined ? undefined : journal()?.get(recordId(correction.source));
-      const data = source?.data as { text?: string; reason?: string } | undefined;
-      const was = source === undefined ? undefined : noteBefore(note.memory, note.note, source.seq);
-      if (note.change === "corrected") return data?.text === undefined || was === undefined ? correction.what : `${correction.what}: "${firstLine(was)}" became "${firstLine(data.text)}"`;
-      return `${correction.what}${was === undefined ? "" : `: "${firstLine(was)}"`}${data?.reason === undefined ? "" : `, saying: ${firstLine(data.reason)}`}`;
+    const resolveCorrectionTexts = (rows: readonly Correction[]): string[] => {
+      const erasedCache = new Map<string, boolean>();
+      const historyCache = new Map<string, StoredRecord[]>();
+      const isErased = (memory: string, note: string): boolean => {
+        const key = `${memory}\0${note}`;
+        const cached = erasedCache.get(key);
+        if (cached !== undefined) return cached;
+        const result = (journal()?.find({ type: NoteErased.name, field: "note", equals: note }) ?? []).some(
+          (stored) => (stored.data as { memory?: unknown }).memory === memory,
+        );
+        erasedCache.set(key, result);
+        return result;
+      };
+      const historyOf = (memory: string, note: string): StoredRecord[] => {
+        const key = `${memory}\0${note}`;
+        const cached = historyCache.get(key);
+        if (cached !== undefined) return cached;
+        const merged = [
+          ...(journal()?.find({ type: NoteWritten.name, field: "note", equals: note }) ?? []),
+          ...(journal()?.find({ type: NoteCorrected.name, field: "note", equals: note }) ?? []),
+        ]
+          .filter((stored) => (stored.data as { memory?: unknown }).memory === memory)
+          .sort((a, b) => a.seq - b.seq);
+        historyCache.set(key, merged);
+        return merged;
+      };
+
+      return rows.map((correction) => {
+        const note = correction.note;
+        if (note === undefined || note.change === "erased" || isErased(note.memory, note.note)) return correction.what;
+        const source = correction.source === undefined ? undefined : journal()?.get(recordId(correction.source));
+        const data = source?.data as { text?: string; reason?: string } | undefined;
+        let was: string | undefined;
+        if (source !== undefined) {
+          const hist = historyOf(note.memory, note.note);
+          for (let i = hist.length - 1; i >= 0; i -= 1) {
+            if (hist[i]!.seq < source.seq) {
+              was = (hist[i]!.data as { text?: string } | undefined)?.text;
+              break;
+            }
+          }
+        }
+        if (note.change === "corrected") {
+          return data?.text === undefined || was === undefined
+            ? correction.what
+            : `${correction.what}: "${firstLine(was)}" became "${firstLine(data.text)}"`;
+        }
+        return `${correction.what}${was === undefined ? "" : `: "${firstLine(was)}"`}${data?.reason === undefined ? "" : `, saying: ${firstLine(data.reason)}`}`;
+      });
     };
 
     api.on(NoteCorrected, { id: "note-corrected", filter: { "by.kind": "owner" } }, async (data, step, stored) => {
@@ -1513,18 +2367,155 @@ export function rinPlugin(options: RinOptions): Plugin {
       });
     }
 
+    const formatSelfEdit = (row: SelfEditEntry, detail: "summary" | "full"): SelfEditEntry => {
+      if (detail === "full") return row;
+      const whyPreview = previewText(row.why);
+      const detailPreview = row.detail === undefined ? undefined : previewText(row.detail);
+      return {
+        ...row,
+        why: whyPreview.text,
+        ...(whyPreview.truncated === true ? { whyTruncated: true as const } : {}),
+        ...(detailPreview === undefined
+          ? {}
+          : {
+              detail: detailPreview.text,
+              ...(detailPreview.truncated === true ? { detailTruncated: true as const } : {}),
+            }),
+      };
+    };
+
+    const loadPluginEvents = (): StoredRecord[] => {
+      const log = journal();
+      return log === undefined
+        ? []
+        : [
+            ...log.find({ type: CORE_TYPES.pluginInstalled }),
+            ...log.find({ type: CORE_TYPES.pluginUninstalled }),
+          ].sort((a, b) => a.seq - b.seq);
+    };
+
     api.action(action(rinSelfHistory, {
       recovery: "repeat",
       effect: "read",
       world: "niwa",
-      run: async (_input, ctx) => {
+      run: async (input, ctx) => {
         if (whoIs(ctx.caller) !== "owner") throw new RinRefusal("not-owner", "Only the owner can read the self-edit history");
-        const log = journal();
-        const pluginEvents = log === undefined ? [] : [
-          ...log.find({ type: CORE_TYPES.pluginInstalled }),
-          ...log.find({ type: CORE_TYPES.pluginUninstalled }),
-        ].sort((a, b) => a.seq - b.seq);
-        return listSelfHistory(api.db.client, selfEdit, pluginEvents);
+        if (input.edit !== undefined) {
+          if (input.cursor !== undefined || input.section === "installed") {
+            throw new ValidationError('cannot combine "edit" with "cursor" or "section: installed" in "rin.self.history"');
+          }
+          const row = getSelfEdit(api.db.client, input.edit);
+          if (row === undefined || (input.plugin !== undefined && row.plugin !== input.plugin)) {
+            return { mode: selfEdit, edits: [] };
+          }
+          const entry: SelfEditEntry = {
+            edit: row.edit,
+            plugin: row.plugin,
+            module: row.module,
+            hash: row.hash,
+            why: row.why,
+            mode: row.mode as "ask" | "free",
+            at: row.at,
+            status: row.status as SelfEditEntry["status"],
+            ...(row.detail === null ? {} : { detail: row.detail }),
+          };
+          return { mode: selfEdit, edits: [formatSelfEdit(entry, input.detail ?? "full")] };
+        }
+
+        const section = input.section ?? "edits";
+        const limit = input.limit ?? DEFAULT_RIN_PAGE_LIMIT;
+        const detail = input.detail ?? "summary";
+        const maxBytes = detail === "full" ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+        const allInstalled = listInstalledRinPlugins(api.db.client, loadPluginEvents(), input.plugin);
+
+        if (section === "installed") {
+          const filterHash = hashCursorFilter({ section: "installed", plugin: input.plugin ?? null });
+          const afterPlugin =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: rinSelfHistory.name,
+                  filterHash,
+                  keySchema: InstalledCursorSchema,
+                }).key.plugin;
+          const filtered =
+            afterPlugin === undefined
+              ? allInstalled
+              : allInstalled.filter((entry) => entry.plugin.localeCompare(afterPlugin) > 0);
+          const hasMoreRows = filtered.length > limit;
+          const page = hasMoreRows ? filtered.slice(0, limit) : filtered;
+          const packed = packPageWithinBytes(
+            page,
+            maxBytes,
+            (items, hasMore) => ({
+              mode: selfEdit,
+              installed: items,
+              installedCount: allInstalled.length,
+              ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+            }),
+            hasMoreRows,
+          );
+          const hasMore = hasMoreRows || packed.stoppedByBytes;
+          const last = packed.items.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({
+                  a: rinSelfHistory.name,
+                  f: filterHash,
+                  k: { plugin: last.plugin },
+                })
+              : undefined;
+          return {
+            mode: selfEdit,
+            installed: packed.items,
+            installedCount: allInstalled.length,
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+          };
+        }
+
+        const filterHash = hashCursorFilter({ section: "edits", plugin: input.plugin ?? null });
+        const after =
+          input.cursor === undefined
+            ? undefined
+            : decodeCursor(input.cursor, {
+                action: rinSelfHistory.name,
+                filterHash,
+                keySchema: SelfEditCursorSchema,
+              }).key;
+        const rows = listSelfEditsPage(api.db.client, {
+          ...(input.plugin === undefined ? {} : { plugin: input.plugin }),
+          limit: limit + 1,
+          ...(after === undefined ? {} : { after }),
+        });
+        const hasMoreRows = rows.length > limit;
+        const page = hasMoreRows ? rows.slice(0, limit) : rows;
+        const packed = packPageWithinBytes(
+          page,
+          maxBytes,
+          (items, hasMore) => ({
+            mode: selfEdit,
+            edits: items.map((e) => formatSelfEdit(e, detail)),
+            installedCount: allInstalled.length,
+            ...(hasMore ? { nextCursor: "placeholder", hasMore: true as const } : {}),
+          }),
+          hasMoreRows,
+        );
+        const hasMore = hasMoreRows || packed.stoppedByBytes;
+        const last = packed.items.at(-1);
+        const nextCursor =
+          hasMore && last !== undefined
+            ? encodeCursor({
+                a: rinSelfHistory.name,
+                f: filterHash,
+                k: { at: last.at, edit: last.edit },
+              })
+            : undefined;
+        return {
+          mode: selfEdit,
+          edits: packed.items.map((e) => formatSelfEdit(e, detail)),
+          installedCount: allInstalled.length,
+          ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+        };
       },
     }));
 
@@ -1554,5 +2545,5 @@ export function rinPlugin(options: RinOptions): Plugin {
         rules: ruledRuleCount(api.db.client),
       };
     });
-  });
+  }, { summary: "Personal agent inbox, attention, charter, and cases" });
 }

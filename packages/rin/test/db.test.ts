@@ -208,5 +208,5 @@ test("rin migrations register cleanly and write domain entities atomically onto 
 
   await w.owner.call(rinCaseClose, { case: tracked.case });
   expect((await w.owner.call(rinCaseList, {})).cases).toEqual([]);
-  expect((await w.owner.call(rinAttention, {})).items).toHaveLength(1);
+  expect((await w.owner.call(rinAttention, { allStatuses: true })).items).toHaveLength(1);
 });

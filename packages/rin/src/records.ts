@@ -11,10 +11,13 @@ import { Address, actionRef, record } from "@niwa-labs/core";
 import { PromptSectionInput, PromptSectionOutput, TurnAuthor, TurnId } from "@niwa-labs/agent/records";
 
 import {
+  AttentionCounts,
   AttentionItem,
   CharterMode,
+  CharterStatusCounts,
   CommunicationPreference,
   Contact,
+  ContextSection,
   CorrectionEvidence,
   CorrectionId,
   CorrectionItem,
@@ -25,6 +28,7 @@ import {
   EditProposal,
   Hash,
   HoldReason,
+  InstalledRinPlugin,
   ItemId,
   ItemStatus,
   LearningBasis,
@@ -36,6 +40,8 @@ import {
   RinModule,
   RuleId,
   RuleItem,
+  RuleLearning,
+  SelfEditEntry,
   SelfEditMode,
   Subject,
   Text,
@@ -57,16 +63,20 @@ import {
   rinSelfInstall,
 } from "./actions.ts";
 export {
+  AttentionCounts,
   AttentionItem,
   CharterMode,
+  CharterStatusCounts,
   CommunicationPreference,
   Contact,
+  ContextSection,
   CorrectionId,
   CorrectionItem,
   Decision,
   Delivery,
   EditId,
   HoldReason,
+  InstalledRinPlugin,
   ItemId,
   ItemStatus,
   NoteChange,
@@ -76,6 +86,8 @@ export {
   OccasionKind,
   RuleId,
   RuleItem,
+  RuleLearning,
+  SelfEditEntry,
   SelfEditMode,
   Subject,
   Topic,
@@ -381,16 +393,36 @@ export const RIN_TYPES = [
 
 // ---- actions --------------------------------------------------------------------------------------------------
 
+const BriefingBudget = z.number().int().min(256).max(8_000).optional();
+const ContinuationCursor = z.string().min(1).max(2048).optional();
+
 export const rinBriefing = actionRef("rin.briefing", {
-  description: "Rin's section of a briefing: what she held for the owner's next contact, and the rules of her charter that wait for his word.",
-  input: z.object({ agent: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/) }),
-  output: z.object({ text: z.string() }),
+  description: "Build Rin's briefing section of held next-contact items and pending charter proposals.",
+  input: z.object({
+    agent: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/).describe("Agent name"),
+    budget: BriefingBudget.describe("Max briefing budget in tokens (default 2000, max 8000)"),
+    cursor: ContinuationCursor.describe("Continuation cursor when briefing exceeds budget"),
+  }),
+  output: z.object({
+    text: z.string(),
+    truncated: z.literal(true).optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const rinPromptCharter = actionRef("rin.prompt.charter", {
-  description: "Rin's charter as a section of the prompt of her sessions: the rules the owner confirmed, as they stand when a session starts.",
-  input: PromptSectionInput,
-  output: PromptSectionOutput,
+  description: "Render confirmed Rin charter rules for injection into her session system prompt.",
+  input: PromptSectionInput.extend({
+    agent: PromptSectionInput.shape.agent.describe("Agent name"),
+    budget: BriefingBudget.describe("Max charter prompt budget in tokens (default 2000, max 8000)"),
+    cursor: ContinuationCursor.describe("Continuation cursor when charter exceeds budget"),
+  }),
+  output: PromptSectionOutput.extend({
+    truncated: z.literal(true).optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 /** The actions of Rin's attention and charter, for her hands. */

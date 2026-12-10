@@ -3,7 +3,7 @@
  * over the host's single SQLite database.
  */
 
-import { and, asc, count, desc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import type { StoredRecord } from "@niwa-labs/core";
@@ -17,21 +17,24 @@ import { CHARTER_RULE_TRANSITIONS, COMMUNICATION_TEXT } from "./charter.ts";
 import type { Correction, Rule } from "./charter.ts";
 import { sessionNameOf } from "./presence.ts";
 import type { Working } from "./presence.ts";
-import { pluginInstall, rinSelfHistory } from "./records.ts";
+import { pluginInstall } from "./records.ts";
 import type {
+  AttentionCounts,
   AttentionItem,
+  CharterStatusCounts,
   Contact,
   CorrectionId,
   Decision,
   Delivery,
   HoldReason,
+  InstalledRinPlugin,
   ItemId,
   ItemStatus,
   NoteChange,
   OccasionId,
   OccasionItem,
   RuleId,
-  SelfEditMode,
+  SelfEditEntry,
   Subject,
   Topic,
 } from "./records.ts";
@@ -464,11 +467,6 @@ function subjectParts(subject: Subject): { kind: "occasion" | "turn"; id: string
 
 function subjectFromParts(kind: string, id: string): Subject {
   return kind === "occasion" ? { kind: "occasion", occasion: id as OccasionId } : { kind: "turn", turn: id };
-}
-
-function firstLine(text: string, max = 300): string {
-  const line = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
-  return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`;
 }
 
 export function writeCaseTracked(
@@ -1055,7 +1053,7 @@ export function upsertInboxTurn(
       turn: data.turn,
       kind: data.kind,
       authorJson: JSON.stringify(data.author),
-      text: firstLine(data.text, 300),
+      text: data.text,
       decided,
       at: meta.at,
       seq: meta.seq,
@@ -1215,6 +1213,34 @@ export function listOpenCases(client: DrizzleDb): CaseRow[] {
     .map(decodeCaseRow);
 }
 
+export function listOpenCasesPage(
+  client: DrizzleDb,
+  opts: {
+    readonly dueBefore?: number;
+    readonly limit: number;
+    readonly after?: { readonly due: number; readonly case: string };
+  },
+): CaseRow[] {
+  const conditions = [eq(rinCases.status, "open")];
+  if (opts.dueBefore !== undefined) conditions.push(lte(rinCases.due, opts.dueBefore));
+  if (opts.after !== undefined) {
+    conditions.push(
+      or(
+        gt(rinCases.due, opts.after.due),
+        and(eq(rinCases.due, opts.after.due), gt(rinCases.caseId, opts.after.case)),
+      )!,
+    );
+  }
+  return client
+    .select()
+    .from(rinCases)
+    .where(and(...conditions))
+    .orderBy(asc(rinCases.due), asc(rinCases.caseId))
+    .limit(opts.limit)
+    .all()
+    .map(decodeCaseRow);
+}
+
 export function findOpenCasesByRequest(client: DrizzleDb, requestId: string): CaseRow[] {
   return client
     .select()
@@ -1291,6 +1317,47 @@ export function listOpenOccasions(client: DrizzleDb): OccasionItem[] {
       count: row.count,
       ...(row.decision === null ? {} : { decision: row.decision as Decision }),
       at: row.at,
+    }));
+}
+
+export interface OccasionRow extends OccasionItem {
+  readonly seq: number;
+}
+
+export function listOpenOccasionsPage(
+  client: DrizzleDb,
+  opts: {
+    readonly limit: number;
+    readonly after?: { readonly at: number; readonly seq: number; readonly occasion: string };
+  },
+): OccasionRow[] {
+  const conditions = [eq(rinOccasions.status, "open")];
+  if (opts.after !== undefined) {
+    const a = opts.after;
+    conditions.push(
+      or(
+        lt(rinOccasions.at, a.at),
+        and(eq(rinOccasions.at, a.at), lt(rinOccasions.seq, a.seq)),
+        and(eq(rinOccasions.at, a.at), eq(rinOccasions.seq, a.seq), lt(rinOccasions.occasion, a.occasion)),
+      )!,
+    );
+  }
+  return client
+    .select()
+    .from(rinOccasions)
+    .where(and(...conditions))
+    .orderBy(desc(rinOccasions.at), desc(rinOccasions.seq), desc(rinOccasions.occasion))
+    .limit(opts.limit)
+    .all()
+    .map((row) => ({
+      occasion: row.occasion as OccasionId,
+      key: row.key,
+      kind: row.kind,
+      text: row.text,
+      count: row.count,
+      ...(row.decision === null ? {} : { decision: row.decision as Decision }),
+      at: row.at,
+      seq: row.seq,
     }));
 }
 
@@ -1413,7 +1480,12 @@ export function heldItemCount(client: DrizzleDb): number {
   );
 }
 
-function toAttentionItem(row: {
+export interface AttentionItemRow extends AttentionItem {
+  readonly subject: Subject;
+  readonly seq: number;
+}
+
+function toAttentionItemRow(row: {
   item: string;
   subjectKind: string;
   subjectId: string;
@@ -1423,9 +1495,10 @@ function toAttentionItem(row: {
   why: string | null;
   rule: string | null;
   at: number;
+  seq: number;
   occasionKind: string | null;
   occasionCount: number | null;
-}): AttentionItem {
+}): AttentionItemRow {
   return {
     item: row.item as ItemId,
     subject: subjectFromParts(row.subjectKind, row.subjectId),
@@ -1437,6 +1510,7 @@ function toAttentionItem(row: {
     ...(row.occasionCount === null ? {} : { count: row.occasionCount }),
     ...(row.rule === null ? {} : { rule: row.rule as RuleId }),
     at: row.at,
+    seq: row.seq,
   };
 }
 
@@ -1452,6 +1526,7 @@ function attentionItemsQuery(client: DrizzleDb) {
       why: rinAttentionItems.why,
       rule: rinAttentionItems.rule,
       at: rinAttentionItems.at,
+      seq: rinAttentionItems.seq,
       occasionKind: rinOccasions.kind,
       occasionCount: rinOccasions.count,
     })
@@ -1462,10 +1537,70 @@ function attentionItemsQuery(client: DrizzleDb) {
     );
 }
 
+export function countAttentionItemsByStatus(client: DrizzleDb): AttentionCounts {
+  const counts: Record<ItemStatus, number> = {
+    held: 0,
+    sending: 0,
+    unsure: 0,
+    said: 0,
+    brought: 0,
+    dropped: 0,
+    dismissed: 0,
+  };
+  const rows = client
+    .select({ status: rinAttentionItems.status, total: count() })
+    .from(rinAttentionItems)
+    .groupBy(rinAttentionItems.status)
+    .all();
+  for (const row of rows) {
+    if (row.status in counts) {
+      counts[row.status as ItemStatus] = row.total;
+    }
+  }
+  return counts;
+}
+
+export function listAttentionItemsPage(
+  client: DrizzleDb,
+  opts: {
+    readonly statuses?: readonly ItemStatus[];
+    readonly limit: number;
+    readonly after?: { readonly at: number; readonly seq: number; readonly item: string };
+  },
+): AttentionItemRow[] {
+  const conditions = [];
+  if (opts.statuses !== undefined && opts.statuses.length > 0) {
+    conditions.push(inArray(rinAttentionItems.status, [...opts.statuses]));
+  }
+  if (opts.after !== undefined) {
+    const a = opts.after;
+    conditions.push(
+      or(
+        lt(rinAttentionItems.at, a.at),
+        and(eq(rinAttentionItems.at, a.at), lt(rinAttentionItems.seq, a.seq)),
+        and(eq(rinAttentionItems.at, a.at), eq(rinAttentionItems.seq, a.seq), lt(rinAttentionItems.item, a.item)),
+      )!,
+    );
+  }
+  const base = attentionItemsQuery(client);
+  const filtered = conditions.length === 0 ? base : base.where(and(...conditions));
+  return filtered
+    .orderBy(desc(rinAttentionItems.at), desc(rinAttentionItems.seq), desc(rinAttentionItems.item))
+    .limit(opts.limit)
+    .all()
+    .map(toAttentionItemRow);
+}
+
 export function listAttentionItems(client: DrizzleDb, status?: ItemStatus): AttentionItem[] {
   const base = attentionItemsQuery(client);
   const filtered = status === undefined ? base : base.where(eq(rinAttentionItems.status, status));
-  return filtered.orderBy(desc(rinAttentionItems.at), desc(rinAttentionItems.seq)).all().map(toAttentionItem);
+  return filtered
+    .orderBy(desc(rinAttentionItems.at), desc(rinAttentionItems.seq))
+    .all()
+    .map((row) => {
+      const { seq: _seq, ...item } = toAttentionItemRow(row);
+      return item;
+    });
 }
 
 export function listHeldItemsForContext(client: DrizzleDb): AttentionItem[] {
@@ -1473,7 +1608,10 @@ export function listHeldItemsForContext(client: DrizzleDb): AttentionItem[] {
     .where(eq(rinAttentionItems.status, "held"))
     .orderBy(asc(rinAttentionItems.createdSeq))
     .all()
-    .map(toAttentionItem);
+    .map((row) => {
+      const { seq: _seq, ...item } = toAttentionItemRow(row);
+      return item;
+    });
 }
 
 export function listBroughtItemsDetail(
@@ -1514,7 +1652,7 @@ export function listBroughtItemsDetail(
   });
 }
 
-export function listBriefingText(client: DrizzleDb): string {
+export function listBriefingLines(client: DrizzleDb): string[] {
   const attach = client
     .select({ session: rinPresence.session, seq: rinPresence.attachedSeq })
     .from(rinPresence)
@@ -1557,7 +1695,11 @@ export function listBriefingText(client: DrizzleDb): string {
     const countSuffix = row.count !== null && row.count > 1 ? ` (came up ${row.count} times)` : "";
     lines.push(`- ${row.text}${countSuffix}`);
   }
-  return lines.join("\n");
+  return lines;
+}
+
+export function listBriefingText(client: DrizzleDb): string {
+  return listBriefingLines(client).join("\n");
 }
 
 // ---- indexed queries: presence ------------------------------------------------------------------------------
@@ -1567,7 +1709,41 @@ export function listWorkingNow(client: DrizzleDb): Working[] {
     .select({ session: rinPresence.session, cwd: rinPresence.cwd, agent: rinPresence.agent })
     .from(rinPresence)
     .where(eq(rinPresence.status, "active"))
-    .orderBy(asc(rinPresence.attachedSeq))
+    .orderBy(asc(rinPresence.attachedSeq), asc(rinPresence.session))
+    .all();
+}
+
+export function workingNowCount(client: DrizzleDb): number {
+  return (
+    client.select({ total: count() }).from(rinPresence).where(eq(rinPresence.status, "active")).get()?.total ?? 0
+  );
+}
+
+export function listWorkingNowPage(
+  client: DrizzleDb,
+  opts: { readonly limit: number; readonly after?: { readonly seq: number; readonly session: string } },
+): Array<Working & { readonly seq: number }> {
+  const conditions = [eq(rinPresence.status, "active")];
+  if (opts.after !== undefined) {
+    const a = opts.after;
+    conditions.push(
+      or(
+        gt(rinPresence.attachedSeq, a.seq),
+        and(eq(rinPresence.attachedSeq, a.seq), gt(rinPresence.session, a.session)),
+      )!,
+    );
+  }
+  return client
+    .select({
+      session: rinPresence.session,
+      cwd: rinPresence.cwd,
+      agent: rinPresence.agent,
+      seq: rinPresence.attachedSeq,
+    })
+    .from(rinPresence)
+    .where(and(...conditions))
+    .orderBy(asc(rinPresence.attachedSeq), asc(rinPresence.session))
+    .limit(opts.limit)
     .all();
 }
 
@@ -1583,6 +1759,7 @@ function decodeRuleRow(row: typeof rinCharterRules.$inferSelect): Rule {
     ...(row.byJson === null ? {} : { by: JSON.parse(row.byJson) as TurnAuthor }),
     ...(row.learningJson === null ? {} : { learning: JSON.parse(row.learningJson) as Rule["learning"] }),
     at: row.at,
+    seq: row.seq,
   };
 }
 
@@ -1604,7 +1781,103 @@ function decodeCorrectionRow(row: typeof rinCorrections.$inferSelect): Correctio
 export function listRules(client: DrizzleDb, statuses?: readonly Rule["status"][]): Rule[] {
   const base = client.select().from(rinCharterRules);
   const filtered = statuses === undefined ? base : base.where(inArray(rinCharterRules.status, [...statuses]));
-  return filtered.orderBy(asc(rinCharterRules.seq)).all().map(decodeRuleRow);
+  return filtered.orderBy(asc(rinCharterRules.seq), asc(rinCharterRules.rule)).all().map(decodeRuleRow);
+}
+
+export function listRulesPage(
+  client: DrizzleDb,
+  opts: {
+    readonly statuses?: readonly Rule["status"][];
+    readonly aboutPrefix?: string;
+    readonly limit: number;
+    readonly after?: { readonly seq: number; readonly rule: string };
+  },
+): Rule[] {
+  const conditions = [];
+  if (opts.statuses !== undefined && opts.statuses.length > 0) {
+    conditions.push(inArray(rinCharterRules.status, [...opts.statuses]));
+  }
+  if (opts.aboutPrefix !== undefined) {
+    conditions.push(sql`substr(${rinCharterRules.about}, 1, length(${opts.aboutPrefix})) = ${opts.aboutPrefix}`);
+  }
+  if (opts.after !== undefined) {
+    const a = opts.after;
+    conditions.push(
+      or(gt(rinCharterRules.seq, a.seq), and(eq(rinCharterRules.seq, a.seq), gt(rinCharterRules.rule, a.rule)))!,
+    );
+  }
+  const base = client.select().from(rinCharterRules);
+  const filtered = conditions.length === 0 ? base : base.where(and(...conditions));
+  return filtered
+    .orderBy(asc(rinCharterRules.seq), asc(rinCharterRules.rule))
+    .limit(opts.limit)
+    .all()
+    .map(decodeRuleRow);
+}
+
+export function countCharterRulesByStatus(client: DrizzleDb): CharterStatusCounts {
+  const counts: Record<Rule["status"], number> = {
+    proposed: 0,
+    ruled: 0,
+    learned: 0,
+    declined: 0,
+    retired: 0,
+  };
+  const rows = client
+    .select({ status: rinCharterRules.status, total: count() })
+    .from(rinCharterRules)
+    .groupBy(rinCharterRules.status)
+    .all();
+  for (const row of rows) {
+    if (row.status in counts) {
+      counts[row.status as Rule["status"]] = row.total;
+    }
+  }
+  return counts;
+}
+
+export function activeCharterRuleCount(client: DrizzleDb): number {
+  return (
+    client
+      .select({ total: count() })
+      .from(rinCharterRules)
+      .where(inArray(rinCharterRules.status, ["ruled", "learned"]))
+      .get()?.total ?? 0
+  );
+}
+
+export function correctionsTotalCount(client: DrizzleDb): number {
+  return client.select({ total: count() }).from(rinCorrections).get()?.total ?? 0;
+}
+
+export function listCorrectionsPage(
+  client: DrizzleDb,
+  opts: {
+    readonly aboutPrefix?: string;
+    readonly limit: number;
+    readonly after?: { readonly seq: number; readonly correction: string };
+  },
+): Array<Correction & { readonly recordId: string }> {
+  const conditions = [];
+  if (opts.aboutPrefix !== undefined) {
+    conditions.push(sql`substr(${rinCorrections.about}, 1, length(${opts.aboutPrefix})) = ${opts.aboutPrefix}`);
+  }
+  if (opts.after !== undefined) {
+    const a = opts.after;
+    conditions.push(
+      or(
+        lt(rinCorrections.seq, a.seq),
+        and(eq(rinCorrections.seq, a.seq), lt(rinCorrections.correction, a.correction)),
+      )!,
+    );
+  }
+  const base = client.select().from(rinCorrections);
+  const filtered = conditions.length === 0 ? base : base.where(and(...conditions));
+  return filtered
+    .orderBy(desc(rinCorrections.seq), desc(rinCorrections.correction))
+    .limit(opts.limit)
+    .all()
+    .map(decodeCorrectionRow);
 }
 
 export function getRule(client: DrizzleDb, rule: RuleId): Rule | undefined {
@@ -1685,15 +1958,27 @@ export function getSelfEdit(client: DrizzleDb, edit: string) {
   return client.select().from(rinSelfEdits).where(eq(rinSelfEdits.edit, edit)).get();
 }
 
-export function listSelfHistory(
+export function listSelfEditsPage(
   client: DrizzleDb,
-  mode: SelfEditMode,
-  pluginEvents: readonly StoredRecord[],
-): ReturnType<typeof rinSelfHistory.output.parse> {
-  const edits = client
-    .select()
-    .from(rinSelfEdits)
-    .orderBy(desc(rinSelfEdits.seq))
+  opts: {
+    readonly plugin?: string;
+    readonly limit: number;
+    readonly after?: { readonly at: number; readonly edit: string };
+  },
+): SelfEditEntry[] {
+  const conditions = [];
+  if (opts.plugin !== undefined) conditions.push(eq(rinSelfEdits.plugin, opts.plugin));
+  if (opts.after !== undefined) {
+    const a = opts.after;
+    conditions.push(
+      or(lt(rinSelfEdits.at, a.at), and(eq(rinSelfEdits.at, a.at), lt(rinSelfEdits.edit, a.edit)))!,
+    );
+  }
+  const base = client.select().from(rinSelfEdits);
+  const filtered = conditions.length === 0 ? base : base.where(and(...conditions));
+  return filtered
+    .orderBy(desc(rinSelfEdits.at), desc(rinSelfEdits.edit))
+    .limit(opts.limit)
     .all()
     .map((row) => ({
       edit: row.edit,
@@ -1703,23 +1988,38 @@ export function listSelfHistory(
       why: row.why,
       mode: row.mode as "ask" | "free",
       at: row.at,
-      status: row.status as ReturnType<typeof rinSelfHistory.output.parse>["edits"][number]["status"],
+      status: row.status as SelfEditEntry["status"],
       ...(row.detail === null ? {} : { detail: row.detail }),
     }));
+}
 
-  const proposed = new Set(edits.map((e) => `${e.plugin}:${e.hash}`));
-  const installed = new Map<string, ReturnType<typeof rinSelfHistory.output.parse>["installed"][number]>();
+export function listInstalledRinPlugins(
+  client: DrizzleDb,
+  pluginEvents: readonly StoredRecord[],
+  pluginFilter?: string,
+): InstalledRinPlugin[] {
+  const rows = (
+    pluginFilter === undefined
+      ? client.select({ plugin: rinSelfEdits.plugin, hash: rinSelfEdits.hash }).from(rinSelfEdits)
+      : client
+          .select({ plugin: rinSelfEdits.plugin, hash: rinSelfEdits.hash })
+          .from(rinSelfEdits)
+          .where(eq(rinSelfEdits.plugin, pluginFilter))
+  ).all();
+  const proposed = new Set(rows.map((e) => `${e.plugin}:${e.hash}`));
+  const installed = new Map<string, InstalledRinPlugin>();
   for (const row of pluginEvents) {
     const parsed = pluginInstall.output.safeParse(row.data);
     if (parsed.success && proposed.has(`${parsed.data.plugin}:${parsed.data.hash}`)) {
-      installed.set(parsed.data.plugin, parsed.data);
+      if (pluginFilter === undefined || parsed.data.plugin === pluginFilter) {
+        installed.set(parsed.data.plugin, parsed.data);
+      }
     } else {
       const pluginName = (row.data as { plugin?: unknown })?.plugin;
       if (typeof pluginName === "string") installed.delete(pluginName);
     }
   }
-
-  return { mode, edits, installed: [...installed.values()] };
+  return [...installed.values()].sort((a, b) => a.plugin.localeCompare(b.plugin));
 }
 
 // ---- indexed queries: inbox & conversation ------------------------------------------------------------------
@@ -1728,53 +2028,105 @@ export function hasQueuedTurnForRin(client: DrizzleDb, turn: string): boolean {
   return client.select({ turn: rinInbox.turn }).from(rinInbox).where(eq(rinInbox.turn, turn)).limit(1).get() !== undefined;
 }
 
-export function listInboxTurns(client: DrizzleDb, opts: { readonly decided?: boolean; readonly limit: number }) {
-  const wantDecided = opts.decided === true;
+export interface InboxTurnRow {
+  readonly turn: string;
+  readonly kind: "message" | "fact";
+  readonly from: TurnAuthor;
+  readonly text: string;
+  readonly decided: boolean;
+  readonly seq: number;
+}
+
+function decodeInboxTurn(row: typeof rinInbox.$inferSelect): InboxTurnRow {
+  return {
+    turn: row.turn,
+    kind: row.kind as "message" | "fact",
+    from: JSON.parse(row.authorJson) as TurnAuthor,
+    text: row.text,
+    decided: row.decided,
+    seq: row.seq,
+  };
+}
+
+export function getInboxTurn(client: DrizzleDb, turn: string): InboxTurnRow | undefined {
+  const row = client.select().from(rinInbox).where(eq(rinInbox.turn, turn)).get();
+  return row === undefined ? undefined : decodeInboxTurn(row);
+}
+
+export function listInboxTurnsPage(
+  client: DrizzleDb,
+  opts: {
+    readonly decided: boolean;
+    readonly limit: number;
+    readonly after?: { readonly seq: number; readonly turn: string };
+  },
+): InboxTurnRow[] {
+  const conditions = [eq(rinInbox.decided, opts.decided)];
+  if (opts.after !== undefined) {
+    const a = opts.after;
+    conditions.push(or(lt(rinInbox.seq, a.seq), and(eq(rinInbox.seq, a.seq), lt(rinInbox.turn, a.turn)))!);
+  }
   return client
     .select()
     .from(rinInbox)
-    .where(eq(rinInbox.decided, wantDecided))
-    .orderBy(desc(rinInbox.seq))
+    .where(and(...conditions))
+    .orderBy(desc(rinInbox.seq), desc(rinInbox.turn))
     .limit(opts.limit)
     .all()
-    .map((row) => ({
-      turn: row.turn,
-      kind: row.kind as "message" | "fact",
-      from: JSON.parse(row.authorJson) as TurnAuthor,
-      text: row.text,
-      decided: row.decided,
-    }));
+    .map(decodeInboxTurn);
 }
 
-export function listConversationMessages(
-  client: DrizzleDb,
-  conversation: string,
-  limit: number,
-): Array<{
+export interface ConversationMessageRow {
+  readonly seq: number;
   readonly id: string;
   readonly turn?: string;
   readonly from: "owner" | "rin";
   readonly text: string;
   readonly at: number;
   readonly delivery?: Delivery;
-}> {
-  const rows = client
-    .select()
-    .from(rinConversationMessages)
-    .where(eq(rinConversationMessages.conversation, conversation))
-    .orderBy(desc(rinConversationMessages.seq))
-    .limit(limit)
-    .all()
-    .reverse();
+}
 
-  return rows.map((row) => ({
+function decodeConversationRow(row: typeof rinConversationMessages.$inferSelect): ConversationMessageRow {
+  return {
+    seq: row.seq,
     id: row.id,
     turn: row.turn,
     from: row.sender as "owner" | "rin",
     text: row.text,
     at: row.at,
     ...(row.delivery === null ? {} : { delivery: row.delivery as Delivery }),
-  }));
+  };
+}
+
+export function getConversationMessage(
+  client: DrizzleDb,
+  conversation: string,
+  id: string,
+): ConversationMessageRow | undefined {
+  const row = client
+    .select()
+    .from(rinConversationMessages)
+    .where(and(eq(rinConversationMessages.conversation, conversation), eq(rinConversationMessages.id, id)))
+    .get();
+  return row === undefined ? undefined : decodeConversationRow(row);
+}
+
+export function listConversationMessagesPage(
+  client: DrizzleDb,
+  opts: { readonly conversation: string; readonly limit: number; readonly beforeSeq?: number },
+): ConversationMessageRow[] {
+  const conditions = [eq(rinConversationMessages.conversation, opts.conversation)];
+  if (opts.beforeSeq !== undefined) {
+    conditions.push(lt(rinConversationMessages.seq, opts.beforeSeq));
+  }
+  return client
+    .select()
+    .from(rinConversationMessages)
+    .where(and(...conditions))
+    .orderBy(desc(rinConversationMessages.seq))
+    .limit(opts.limit)
+    .all()
+    .map(decodeConversationRow);
 }
 
 // ---- reactive confirmation & single-shot delivery helpers ---------------------------------------------------

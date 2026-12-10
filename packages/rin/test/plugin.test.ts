@@ -268,7 +268,7 @@ test("a request answer closes its case quietly and closing an overdue case drops
 
   await w.owner.call(rinCaseClose, { ...overdue, reason: "Warehouse confirmed outside Niwa" });
   await w.rin.call(rinCaseClose, overdue);
-  await eventually(async () => (await w.owner.call(rinAttention, {})).items.some((item) => item.item === reminder.item && item.status === "dropped"));
+  await eventually(async () => ((await w.owner.call(rinAttention, { status: "dropped" })).items ?? []).some((item) => item.item === reminder.item && item.status === "dropped"));
   await expect(w.rin.call(rinAttend, { subject, decision: "next-contact", text: "Stale reminder" })).rejects.toThrow("no such occasion");
   await w.clock.advance(9 * HOUR);
   await eventually(() => w.consolidated.length === 1);
@@ -355,7 +355,7 @@ test("an occasion reaches her once while it holds, with what she weighs", async 
   expect((await w.lead.call(rinNotice, { key: "ci:pr-101", kind: "ci", text: "CI is red on PR 101 again" })).status).toBe("repeated");
   await Bun.sleep(50);
   expect(w.told).toHaveLength(1);
-  const { occasions } = await w.owner.call(rinAttention, {});
+  const { occasions } = await w.owner.call(rinAttention, { section: "occasions" });
   expect(occasions).toMatchObject([{ key: "ci:pr-101", count: 3 }]);
 });
 
@@ -394,8 +394,8 @@ test("the stub model's decisions: silence keeps, the next contact waits for his 
   await w.owner.call(messageSendRef, { to: { kind: "agent", id: "rin" }, body: { type: "update", text: "morning" } });
   await toldCount(w, before + 1);
   expect(w.told.at(-1)).toContain("- The review is done: two comments");
-  const { items } = await w.owner.call(rinAttention, {});
-  expect(items.map((one) => [one.text, one.status])).toEqual([
+  const { items } = await w.owner.call(rinAttention, { allStatuses: true });
+  expect((items ?? []).map((one) => [one.text, one.status])).toEqual([
     ["The lead has been stuck for an hour", "said"],
     ["The review is done: two comments", "brought"],
   ]);
@@ -407,11 +407,14 @@ test("a fact of her inbox, a task's outcome, can be decided about by the id her 
   await w.agents("agent.turn.queued", { agent: "lead", turn: "fact-0b0b0b", kind: "fact", author: { kind: "niwa", by: "tasks" }, text: "not hers" });
   await eventually(async () => (await w.rin.call(rinInbox, {})).turns.length === 1);
   const before = await w.rin.call(rinInbox, {});
-  expect(before.turns).toEqual([{ turn: "fact-0a0a0a", kind: "fact", from: { kind: "niwa", by: "tasks" }, text: "Task task-1 is done: two comments", decided: false }]);
+  expect(before).toEqual({
+    decided: false,
+    turns: [{ turn: "fact-0a0a0a", kind: "fact", from: { kind: "niwa", by: "tasks" }, text: "Task task-1 is done: two comments\nmore" }],
+  });
   const held = await w.rin.call(rinAttend, { subject: { kind: "turn", turn: before.turns[0]!.turn }, decision: "next-contact", text: "The review task is done: two comments" });
   expect(held.outcome).toBe("held");
   expect((await w.rin.call(rinInbox, {})).turns).toEqual([]);
-  expect((await w.rin.call(rinInbox, { decided: true })).turns).toMatchObject([{ turn: "fact-0a0a0a", decided: true }]);
+  expect(await w.rin.call(rinInbox, { decided: true })).toMatchObject({ decided: true, turns: [{ turn: "fact-0a0a0a" }] });
   expect((await w.owner.call(rinBriefing, { agent: "rin" })).text).toBe("- The review task is done: two comments");
 });
 
@@ -540,7 +543,7 @@ test("what may have reached him is not sent again and does not wait for his next
   await w.rin.call(rinAttend, { subject, decision: "now", text: "Main is red" });
   await toldCount(w, 2);
   expect(w.told[1]).toContain("may or may not have reached him");
-  expect((await w.owner.call(rinAttention, {})).items).toMatchObject([{ text: "Main is red", status: "unsure" }]);
+  expect((await w.owner.call(rinAttention, { status: "unsure" })).items).toMatchObject([{ text: "Main is red", status: "unsure" }]);
   expect((await w.owner.call(rinBriefing, { agent: "rin" })).text).toBe("");
   // It counts as told: saying it again is insisting.
   await expect(w.rin.call(rinAttend, { subject, decision: "now", text: "Main is red" })).rejects.toThrow("insist");
@@ -557,7 +560,7 @@ test("what did not reach him because its occasion ended meanwhile is dropped, no
   await w.lead.call(rinNotice, { key: "x:2", kind: "ci", text: "green", ends: true });
   await Bun.sleep(100);
   expect((await w.owner.call(rinBriefing, { agent: "rin" })).text).toBe("");
-  const items = (await w.owner.call(rinAttention, {})).items;
+  const items = (await w.owner.call(rinAttention, {})).items ?? [];
   expect(items.map((one) => one.status)).not.toContain("held");
 });
 
@@ -605,7 +608,7 @@ test("an occasion that ends drops what waited about it", async () => {
   await w.rin.call(rinAttend, { subject: { kind: "occasion", occasion: w.lastOccasion() }, decision: "next-contact", text: "Main was red overnight" });
   expect((await w.lead.call(rinNotice, { key: "ci:main", kind: "ci", text: "Main is green", ends: true })).status).toBe("ended");
   expect((await w.owner.call(rinBriefing, { agent: "rin" })).text).toBe("");
-  expect((await w.owner.call(rinAttention, {})).items).toMatchObject([{ status: "dropped" }]);
+  expect((await w.owner.call(rinAttention, { status: "dropped" })).items).toMatchObject([{ status: "dropped" }]);
 });
 
 test("what was brought up is recorded even when telling her fails", async () => {
@@ -647,7 +650,7 @@ test("a stuck agent is an occasion until a turn reaches it again", async () => {
   await w.agents("agent.turn.delivered", { agent: "lead", turn: "msg-abcde1", session: "claude s9", receipt: { status: "started" } });
   await eventually(async () => (await w.records("rin.occasion.ended")).length === 1);
   expect(w.told).toHaveLength(1);
-  expect((await w.owner.call(rinAttention, {})).occasions).toEqual([]);
+  expect((await w.owner.call(rinAttention, { section: "occasions" })).occasions).toEqual([]);
 });
 
 test("she learns how a workflow run she started ended, and not runs of others", async () => {
@@ -687,7 +690,7 @@ test("a correction is the owner's: Rin writes one only from his own words", asyn
   await expect(w.rin.call(rinCorrect, { about: "tone", what: "Be shorter", source: said.id })).rejects.toThrow("own words");
   const his = await w.owner.call(messageSendRef, { to: { kind: "agent", id: "rin" }, body: { type: "update", text: "too long, keep it to three lines" } });
   const written = await w.rin.call(rinCorrect, { about: "tone", what: "Keep Telegram replies to three lines", source: his.id });
-  const { corrections } = await w.owner.call(rinCharter, {});
+  const { corrections } = await w.owner.call(rinCharter, { section: "corrections" });
   expect(corrections).toMatchObject([{ correction: written.correction, about: "tone", by: { kind: "agent", id: "rin" } }]);
 });
 
@@ -769,7 +772,7 @@ test("auto learns a communication preference from direct owner feedback and only
   expect(await w.records("rin.charter.learned")).toHaveLength(1);
   expect(await w.records("rin.charter.ruled")).toHaveLength(0);
   expect(await w.records("request.created")).toHaveLength(0);
-  expect((await w.owner.call(rinCharter, {})).rules).toMatchObject([{
+  expect((await w.owner.call(rinCharter, { detail: "full" })).rules).toMatchObject([{
     rule: learned.rule, status: "learned", by: { kind: "agent", id: "rin" }, corrections: [correction],
     learning: { preference: "concise", basis: "explicit", evidence: [{ correction, record: String(feedback.id) }] },
   }]);
@@ -787,7 +790,7 @@ test("auto learns a communication preference from direct owner feedback and only
   await expect(w.rin.call(rinCharterRetire, { rule: learned.rule })).rejects.toThrow("only the owner");
   await w.owner.call(rinCharterRetire, { rule: learned.rule, reason: "More detail now" });
   expect((await w.owner.call(rinPromptCharter, { agent: "rin" })).text).not.toContain(learned.rule);
-  expect((await w.owner.call(rinCharter, {})).rules[0]?.status).toBe("retired");
+  expect((await w.owner.call(rinCharter, { status: "retired" })).rules?.[0]?.status).toBe("retired");
   await expect(w.rin.call(rinCharterLearn, { ...input, corrections: [correction] })).rejects.toThrow("already supported");
 });
 
@@ -805,7 +808,7 @@ test("a learned pattern needs independent owner feedback and retiring it blocks 
   const input = { about, preference: "concise", basis: "pattern" } as const;
   await expect(w.rin.call(rinCharterLearn, { ...input, corrections: [a, a, alias] })).rejects.toThrow("2 distinct records");
   const learned = await w.rin.call(rinCharterLearn, { ...input, corrections: [a, alias, b] });
-  expect((await w.owner.call(rinCharter, {})).rules[0]?.learning).toMatchObject({
+  expect((await w.owner.call(rinCharter, { detail: "full" })).rules?.[0]?.learning).toMatchObject({
     basis: "pattern", evidence: [{ correction: a, record: String(firstRecord.id) }, { correction: b }],
   });
   await w.owner.call(rinCharterRetire, { rule: learned.rule });
@@ -828,9 +831,10 @@ test("switching an existing host from ask to auto preserves its pending owner de
     prepareHome: (path) => cp(first.home, path, { recursive: true }),
   });
   expect((await asked(restored, 1)).id).toBe(request.id);
-  expect((await restored.owner.call(rinCharter, {})).rules).toMatchObject([{ rule: proposed.rule, status: "proposed" }]);
+  expect((await restored.owner.call(rinCharter, { status: "proposed" })).rules).toMatchObject([{ rule: proposed.rule, status: "proposed" }]);
   await restored.rin.call(rinCharterLearn, { ...learn, corrections: [correction] });
-  expect((await restored.owner.call(rinCharter, {})).rules.map((one) => one.status)).toEqual(["proposed", "learned"]);
+  expect((await restored.owner.call(rinCharter, {})).countsByStatus).toMatchObject({ proposed: 1, learned: 1 });
+  expect((await restored.owner.call(rinCharter, {})).rules?.map((one) => one.status)).toEqual(["learned"]);
   expect(await restored.records("rin.charter.ruled")).toHaveLength(0);
   await restored.owner.call(requestAnswer, { id: request.id, answer: { ids: ["confirm"] } });
   await eventually(async () => (await restored.records("rin.charter.ruled")).length === 1);
@@ -875,7 +879,7 @@ test("a rule the owner declines stays out of the charter", async () => {
   const asked = (await w.records("request.created"))[0]?.data as { id: string };
   await w.owner.call(requestAnswer, { id: asked.id, answer: { ids: ["decline"] } });
   await eventually(async () => (await w.records("rin.charter.declined")).length === 1);
-  const { rules } = await w.owner.call(rinCharter, {});
+  const { rules } = await w.owner.call(rinCharter, { status: "declined" });
   expect(rules).toMatchObject([{ rule: proposed.rule, status: "declined" }]);
 });
 
@@ -911,8 +915,8 @@ test("what the owner acts out is a correction: a question of hers turned down, s
   const said = await w.rin.call(rinAttend, { subject: { kind: "occasion", occasion: w.lastOccasion() }, decision: "next-contact", text: "Bun has a new release" });
   await expect(w.lead.call(rinDismiss, { item: said.item! })).rejects.toThrow("only the owner");
   await w.owner.call(rinDismiss, { item: said.item!, reason: "I do not care about releases" });
-  const corrections = (await w.owner.call(rinCharter, {})).corrections;
-  expect(corrections.map((one) => one.about)).toEqual(["questions", "attention.news"]);
+  const corrections = (await w.owner.call(rinCharter, { section: "corrections" })).corrections ?? [];
+  expect(corrections.map((one) => one.about)).toEqual(["attention.news", "questions"]);
   expect((await w.owner.call(rinBriefing, { agent: "rin" })).text).toBe("");
 });
 
@@ -926,10 +930,10 @@ test("what the owner did to a note of hers is a correction that reads the note f
   await w.memory("memory.note.written", noteWritten("note-bbbbbbbb", "The owner dislikes mornings"));
   await w.memory("memory.note.retracted", { memory: "rin", note: "note-bbbbbbbb", reason: "He likes them", by: { kind: "owner" } });
   await eventually(async () => (await w.records("rin.corrected")).length === 2);
-  const read = async () => (await w.owner.call(rinCharter, {})).corrections.map((one) => one.what);
+  const read = async () => ((await w.owner.call(rinCharter, { section: "corrections", detail: "full" })).corrections ?? []).map((one) => one.what);
   expect(await read()).toEqual([
-    'The owner changed a note of yours: "The owner eats late" became "The owner eats at nine"',
     'The owner took back a note of yours: "The owner dislikes mornings", saying: He likes them',
+    'The owner changed a note of yours: "The owner eats late" became "The owner eats at nine"',
   ]);
 
   // Erased: what the correction says no longer holds the note's words, though nothing was rewritten.
@@ -937,7 +941,7 @@ test("what the owner did to a note of hers is a correction that reads the note f
   await eventually(async () => (await w.records("rin.corrected")).length === 3);
   const after = await read();
   expect(after.join("\n")).not.toContain("eats");
-  expect(after[0]).toBe("The owner changed a note of yours");
+  expect(after[2]).toBe("The owner changed a note of yours");
   expect(after[1]).toContain("dislikes mornings");
   // The records of her own hold no words of the note either.
   expect(JSON.stringify((await w.records("rin.corrected")).map((row) => row.data))).not.toContain("eats");
@@ -956,7 +960,7 @@ test("the ask for a rule holds none of a note's words, which stay in memory and 
   expect(w.told[0]).not.toContain("eats");
   // Her inbox is journaled: the words of a note erased after the ask are not in it.
   expect(JSON.stringify((await w.records("agent.turn.queued")).map((row) => row.data))).not.toContain("eats");
-  expect((await w.owner.call(rinCharter, {})).corrections.map((one) => one.what).join("\n")).toContain("eats at nine");
+  expect(((await w.owner.call(rinCharter, { section: "corrections", detail: "full" })).corrections ?? []).map((one) => one.what).join("\n")).toContain("eats at nine");
 });
 
 test("a long reason for taking a note back does not make the charter unreadable", async () => {
@@ -964,7 +968,7 @@ test("a long reason for taking a note back does not make the charter unreadable"
   await w.memory("memory.note.written", noteWritten("note-cccccccc", "The owner likes jazz"));
   await w.memory("memory.note.retracted", { memory: "rin", note: "note-cccccccc", reason: "x".repeat(2100), by: { kind: "owner" } });
   await eventually(async () => (await w.records("rin.corrected")).length === 1);
-  const { corrections } = await w.owner.call(rinCharter, {});
+  const corrections = (await w.owner.call(rinCharter, { section: "corrections", detail: "full" })).corrections ?? [];
   expect(corrections).toHaveLength(1);
   expect(corrections[0]!.what.length).toBeLessThanOrEqual(2000);
   expect(corrections[0]!.what).toContain("The owner likes jazz");
@@ -994,7 +998,7 @@ test("only the owner's answer can settle a proposed rule", async () => {
   const proposed = await w.rin.call(rinCharterPropose, { about: "tone", text: "No jokes before ten" });
   const request = await asked(w, 1);
   expect(await w.records("request.answered")).toEqual([]);
-  expect((await w.owner.call(rinCharter, {})).rules).toMatchObject([{ rule: proposed.rule, status: "proposed" }]);
+  expect((await w.owner.call(rinCharter, { status: "proposed" })).rules).toMatchObject([{ rule: proposed.rule, status: "proposed" }]);
   await w.owner.call(requestAnswer, { id: request.id, answer: { ids: ["confirm"] } });
   await eventually(async () => (await w.records("rin.charter.ruled")).length === 1);
   expect((await w.owner.call(rinCharter, {})).rules).toMatchObject([{ rule: proposed.rule, status: "ruled" }]);
@@ -1076,14 +1080,19 @@ test("free mode records the claim and outcome without a request, and the owner c
   expect(await w.owner.call(rinSelfHistory, {})).toMatchObject({
     mode: "free",
     edits: [{ ...proposed, plugin: "rin/extra", status: "installed" }],
+    installedCount: 1,
+  });
+  expect(await w.owner.call(rinSelfHistory, { section: "installed" })).toMatchObject({
+    mode: "free",
     installed: [{ plugin: "rin/extra", version: "v1", hash: proposed.hash }],
+    installedCount: 1,
   });
   await w.owner.call(actionRef("plugin.uninstall", {
     description: "Uninstall selected module.",
     input: z.object({ plugin: z.string(), hash: z.string() }),
     output: z.object({ plugin: z.string(), hash: z.string() }),
   }), { plugin: "rin/extra", hash: proposed.hash });
-  expect((await w.owner.call(rinSelfHistory, {})).installed).toEqual([]);
+  expect((await w.owner.call(rinSelfHistory, { section: "installed" })).installed).toEqual([]);
 });
 
 test("charter and install accept the owner confirmed by the requests surface binding", async () => {
@@ -1149,7 +1158,7 @@ test("simultaneous charter proposals admit one rule, and a late approval cannot 
   await w.owner.call(rinCharterRetire, { rule: winner.value.rule });
   await w.owner.call(requestAnswer, { id: request.id, answer: { ids: ["confirm"] } });
   await eventually(async () => (await w.records("niwa.record.refused")).some(({ data }) => (data as { code?: unknown })?.code === "rule-closed"));
-  expect((await w.owner.call(rinCharter, {})).rules).toMatchObject([{ rule: winner.value.rule, status: "retired" }]);
+  expect((await w.owner.call(rinCharter, { status: "retired" })).rules).toMatchObject([{ rule: winner.value.rule, status: "retired" }]);
 });
 
 test("only Rin proposes to change herself, only when the owner turned it on, and only a plugin of her group", async () => {
