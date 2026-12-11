@@ -164,7 +164,7 @@ function Conversation() {
 }
 
 const OCCASION_LABEL: Readonly<Record<string, string>> = {
-  agent: "Агент", case: "Открытое дело", ci: "Проверки", task: "Задача", question: "Вопрос", workflow: "Сценарий",
+  agent: "Агент", case: "Открытое дело", ci: "Проверки", reminder: "Напоминание", task: "Задача", question: "Вопрос", workflow: "Сценарий",
 };
 
 function Item({ item, owner }: { item: AttentionView; owner: boolean }) {

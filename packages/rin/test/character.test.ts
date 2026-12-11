@@ -40,3 +40,15 @@ test("her prompt answers when a conversation may make a promise and what of his 
   expect(prompt).toContain("A promise on his behalf, or one that sets him a deadline, exists only when he worded it himself or confirmed");
   expect(prompt).toContain("Notes about the owner himself do not leave without his answer");
 });
+
+test("her hands and prompt include dynamic timer management for scheduled reminders", () => {
+  const definition = rinDefinition({ harness: "claude" });
+  for (const hand of ["timer.create", "timer.list", "timer.get", "timer.update", "timer.pause", "timer.resume", "timer.remove"] as const) {
+    expect(HANDS).toContain(hand);
+    expect(definition.hands).toContain(hand);
+  }
+  expect(definition.prompt).toContain("timer.create");
+  expect(definition.prompt).toContain("rin.reminder");
+  expect(definition.prompt).toContain("rin.attend");
+  expect(definition.prompt).toContain("quiet hours");
+});

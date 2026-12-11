@@ -33,6 +33,7 @@ import {
   actionName,
   actionRef,
   agent as agentAddress,
+  callerOf,
   decodeCursor,
   encodeCursor,
   hashCursorFilter,
@@ -43,7 +44,7 @@ import {
   recordId,
   sliceFieldUtf8,
 } from "@niwa-labs/core";
-import type { Address, Caller, HandlerContext, JournalReader, OperationId, RecordType, StoredRecord } from "@niwa-labs/core";
+import type { Address, Caller, HandlerContext, JournalReader, OperationId, Principal, RecordType, StoredRecord } from "@niwa-labs/core";
 import { AGENT, COCKPIT_MODULE, plugin, trigger } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginApi } from "@niwa-labs/plugin";
 import { z } from "zod";
@@ -54,7 +55,8 @@ import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidat
 import { Message as MessageEnvelope, MessageReceived, MessageSent } from "@niwa-labs/messages/records";
 import type { Message } from "@niwa-labs/messages/records";
 import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, question, requestAsk } from "@niwa-labs/requests/records";
-import { timer } from "@niwa-labs/timer";
+import { TimerCreated, TimerFired, TimerRemoved, timer } from "@niwa-labs/timer";
+import type { TimerFiredData } from "@niwa-labs/timer";
 import { RunFinished, RunRequested } from "@niwa-labs/workflow/records";
 
 import {
@@ -248,6 +250,44 @@ function idOf<P extends string>(prefix: P, seed: string): `${P}-${string}` {
 function firstLine(text: string, max = 160): string {
   const line = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
   return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`;
+}
+
+const REMINDER_TEXT_MAX = 2000;
+
+const ReminderPayload = z.object({
+  kind: z.literal("rin.reminder"),
+  text: z.string().trim().min(1),
+});
+
+/** Recurring-safe, sanitized occasion key for a fired reminder timer. */
+function reminderOccasionKey(timerName: string, due: number): string {
+  const safe = timerName.toLowerCase().replace(/[^a-z0-9:./_-]+/g, "-").replace(/^-+|-+$/g, "") || "timer";
+  const suffix = `:${String(Math.trunc(due))}`;
+  const maxLen = 128 - "timer:".length - suffix.length;
+  return `timer:${safe.slice(0, Math.max(1, maxLen))}${suffix}`;
+}
+
+/** Slice a UTF-16 string without splitting a surrogate pair. */
+function sliceCodeUnits(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+/** Format a reminder occasion text within the 2000-char Text limit, with an honest truncation note if clipped. */
+function formatReminderText(timerName: string, body: string): string {
+  const prefix = `Scheduled reminder (timer ${timerName}): `;
+  const full = `${prefix}${body}`;
+  if (full.length <= REMINDER_TEXT_MAX) return full;
+  const note = `… [truncated; full payload in timer.get("${timerName}")]`;
+  const budget = REMINDER_TEXT_MAX - prefix.length - note.length;
+  if (budget > 0) {
+    return `${prefix}${sliceCodeUnits(body, budget).trimEnd()}${note}`;
+  }
+  const shortNote = "… [truncated; full payload in timer.get]";
+  return `${sliceCodeUnits(full, REMINDER_TEXT_MAX - shortNote.length).trimEnd()}${shortNote}`;
 }
 
 /** The choices of a question to the owner that only his yes settles. */
@@ -811,6 +851,60 @@ export function rinPlugin(options: RinOptions): Plugin {
       const how = data.outcome.status === "failed" ? `failed: ${firstLine(data.outcome.error.message)}` : data.outcome.status;
       const text = `The workflow run ${data.run}${label === "" ? "" : ` (${label})`} you started ended: ${how}.`;
       await notice(ctx, { key: `run:${data.run}`, kind: "workflow", text }, { kind: "niwa", by: "workflow" }, String(stored.id));
+    });
+
+    const isTrustedPrincipal = (principal: Principal): boolean => {
+      if (principal.kind === "owner") return true;
+      return whoIs(callerOf(principal)) !== "other";
+    };
+
+    const isTrustedCreatorActor = (actor: Caller): boolean => {
+      if (actor.kind === "host") return true;
+      if (actor.kind === "handler") return String(actor.handler).startsWith("rin/");
+      if (actor.principal?.kind === "owner") return true;
+      return whoIs(actor) !== "other";
+    };
+
+    const latestActiveTimerCreated = (name: string, beforeSeq: number): StoredRecord | undefined => {
+      const reader = journal();
+      if (reader === undefined) return undefined;
+      const created = reader
+        .find({ type: TimerCreated.name, field: "name", equals: name })
+        .filter((row) => row.seq < beforeSeq)
+        .sort((a, b) => a.seq - b.seq)
+        .at(-1);
+      if (created === undefined) return undefined;
+      const removedAfter = reader
+        .find({ type: TimerRemoved.name, field: "name", equals: name })
+        .some((row) => row.seq > created.seq && row.seq < beforeSeq);
+      return removedAfter ? undefined : created;
+    };
+
+    const isTrustedReminderTimer = (data: TimerFiredData, stored: StoredRecord): boolean => {
+      if (data.owner !== undefined) {
+        if (data.owner.kind === "owner") {
+          const created = latestActiveTimerCreated(data.timer, stored.seq);
+          return created === undefined ? true : isTrustedCreatorActor(created.actor);
+        }
+        return isTrustedPrincipal(data.owner);
+      }
+      const created = latestActiveTimerCreated(data.timer, stored.seq);
+      if (created === undefined) return false;
+      const parsed = TimerCreated.schema.safeParse(created.data);
+      if (!parsed.success) return false;
+      if (parsed.data.owner !== undefined) return isTrustedPrincipal(parsed.data.owner);
+      return isTrustedCreatorActor(created.actor);
+    };
+
+    // A dynamic reminder timer created by Rin, the owner, or the host opens a reminder occasion for rin.attend.
+    api.on(TimerFired, { id: "reminder-fired" }, async (data, ctx, stored) => {
+      if (data.timer === "rin-quiet-end") return;
+      const parsed = ReminderPayload.safeParse(data.payload);
+      if (!parsed.success) return;
+      if (!isTrustedReminderTimer(data, stored)) return;
+      const key = reminderOccasionKey(data.timer, data.due);
+      const text = formatReminderText(data.timer, parsed.data.text);
+      await notice(ctx, { key, kind: "reminder", text }, { kind: "niwa", by: "timer" }, String(stored.id));
     });
 
     // ---- her decisions --------------------------------------------------------------------------------------
