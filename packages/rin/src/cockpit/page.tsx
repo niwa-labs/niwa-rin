@@ -7,7 +7,7 @@ import type { commitmentList } from "@niwa-labs/commitments/records";
 import type { memoryTop } from "@niwa-labs/memory/records";
 import { requestOpen } from "@niwa-labs/requests/records";
 import { EntityLink, PageLink, useAction, useCall, useViewer, recordList, useProjection, type ActionRefLike } from "@niwa-labs/cockpit-sdk";
-import { Button, CopyValue, FileRef, Markdown } from "@niwa-labs/ui-kit";
+import { Button, CopyValue, FileRef, Markdown, PageHeading } from "@niwa-labs/ui-kit";
 import { z } from "zod";
 
 import {
@@ -41,8 +41,8 @@ const REPLY_ROUTE = { channel: "cockpit", conversation: RIN } as const;
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section className="flex min-w-0 flex-col gap-2">
-      <h3 className="text-sm font-semibold">{title}</h3>
+    <section className="desk-pane">
+      <h2>{title}</h2>
       {children}
     </section>
   );
@@ -67,7 +67,7 @@ function Talk() {
         });
       }}
     >
-      <textarea className="min-h-16 flex-1 rounded-md border bg-background p-2 text-sm" aria-label="Написать Рин" value={text} placeholder="Написать Рин" onChange={(event) => setText(event.target.value)} />
+      <textarea className="min-h-16 min-w-0 flex-1 rounded-md border bg-background p-2 text-sm" aria-label="Написать Рин" value={text} placeholder="Написать Рин" onChange={(event) => setText(event.target.value)} />
       <Button type="submit" size="sm" disabled={tell.isPending || text.trim() === ""}>
         Отправить
       </Button>
@@ -660,35 +660,41 @@ export function RinPage() {
   const viewer = useViewer();
   const { owner } = viewer;
   return (
-    <article className="desk-page p-4">
-      <h1>Рин</h1>
-      <Questions />
-      <Section title="Поручения и обязательства">
-        <Promises />
-      </Section>
-      {owner && viewer.can(rinCaseList.name) ? (
-        <Section title="Открытые дела">
-          <OpenCases />
-        </Section>
-      ) : null}
-      <Attention />
-      {owner ? (
-        <Section title="Разговор">
-          <Talk />
-          <Conversation />
-        </Section>
-      ) : null}
-      <Section title="Устав">
-        <Charter />
-      </Section>
-      {owner ? <SelfEdits /> : null}
-      <details className="space-y-2">
-        <summary className="cursor-pointer text-sm font-semibold">Приоритетная память</summary>
-        <Memory />
-      </details>
-      <Section title="Агенты Рин">
-        <Agents />
-      </Section>
+    <article className="desk-page" data-slot="rin-page">
+      <PageHeading title="Рин" />
+      <div className="desk-split">
+        <div className="desk-stack">
+          <Questions />
+          {owner && (
+            <Section title="Разговор">
+              <Talk />
+              <Conversation />
+            </Section>
+          )}
+          <Attention />
+        </div>
+        <div className="desk-stack">
+          <Section title="Поручения и обязательства">
+            <Promises />
+          </Section>
+          {owner && viewer.can(rinCaseList.name) && (
+            <Section title="Открытые дела">
+              <OpenCases />
+            </Section>
+          )}
+          <Section title="Устав">
+            <Charter />
+          </Section>
+          {owner && <SelfEdits />}
+          <details className="desk-pane">
+            <summary>Приоритетная память</summary>
+            <Memory />
+          </details>
+          <Section title="Агенты Рин">
+            <Agents />
+          </Section>
+        </div>
+      </div>
     </article>
   );
 }
@@ -713,8 +719,11 @@ export function AttentionTile() {
   const recent = useProjection(recentActivity);
   const attention = useCall(rinAttention, { countsOnly: true }, { refreshOn: { types: ["rin.attention.*"] } });
   return (
-    <section data-slot="rin-tile" className="desk-section"><h2>Последние действия Рин</h2>
-      <PageLink to="/rin">Открыть Рин →</PageLink>
+    <section data-slot="rin-tile" className="desk-section">
+      <header className="desk-tools">
+        <h2>Действия Рин</h2>
+        <PageLink to="/rin">Открыть Рин →</PageLink>
+      </header>
       {attention.error ? <p role="alert">{attention.error.message}</p> : attention.data?.counts && <p>{tileText(attention.data.counts)}</p>}
       {!recent.length && <p>Заметных действий пока нет.</p>}
       {recent.length > 0 && <ul className="space-y-2">{recent.toReversed().map((record) => {
