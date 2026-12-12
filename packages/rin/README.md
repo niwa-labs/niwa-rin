@@ -54,7 +54,8 @@ Her sessions use only niwa's tools, through her hands (`HANDS`).
 Everything that happens reaches her inbox as a fact: a task's outcome, a
 digest of a session attached to her, a promise falling due, and the occasions
 of her attention — what someone tells her with `rin.notice`, an agent she
-leads that cannot be reached, a workflow run she started that ended. For each
+leads that cannot be reached, a workflow run she started that ended, an open
+case reaching its deadline, or a scheduled reminder firing. For each
 she decides with `rin.attend`: stay silent, keep a note, tell the owner at his
 next contact, tell him now, or insist.
 
@@ -98,6 +99,19 @@ At the deadline an open case produces one occasion. Rin decides with
 ceiling and ordinary notification deduplication apply. Closing a case
 settles its timer and drops any reminder still waiting for delivery.
 The journal preserves the deadline and closure across host restarts.
+
+## Scheduled reminders
+
+Rin has access to Niwa's dynamic timer actions (`timer.create`, `timer.list`,
+`timer.get`, `timer.update`, `timer.pause`, `timer.resume` and `timer.remove`)
+to schedule standalone one-shot (`at`) or recurring (`every`, `daily`, `cron`)
+reminders with payload `{ kind: "rin.reminder", text }`.
+
+When a reminder timer created by Rin, the owner or the host fires, the plugin
+verifies timer owner provenance and routes it as a reminder occasion for
+`rin.attend`. The occasion key includes the firing's due timestamp so each
+recurring firing wakes Rin while journal replays stay idempotent. Quiet hours
+and the safety ceiling apply as with any other occasion.
 
 ## Corrections and the charter
 

@@ -1,21 +1,26 @@
 # Rin
 
 Rin is an agent that runs inside the [Niwa host](https://github.com/niwa-labs/niwa).
-She keeps track of commitments and open decisions, weighs when to bring
-something to the owner's attention, and adapts to corrections through an
-owner-approved charter. She can take work from the owner or get the outcomes
-of tasks and runs she started. Her Cockpit page at `/rin` brings together the
-conversation, attention, promises, memory and charter.
+She keeps track of commitments, open cases, scheduled reminders and open
+decisions, weighs when to bring something to the owner's attention, and adapts
+to corrections through an owner-approved charter. She can take work from the
+owner, follow up on tasks and runs she started, and schedule one-shot or
+recurring reminders through Niwa's dynamic timers. Her Cockpit page at `/rin`
+brings together the conversation, attention, open cases, promises, memory and
+charter.
 
 Rin composes three packages from
 [Niwa Plugins](https://github.com/niwa-labs/niwa-plugins). Memory keeps
 notes and their sources, commitments tracks promises and deadlines, and
 delegate lets the owner entrust a bounded decision to Rin. Niwa provides
-the underlying agent identity, messages, requests, timers and workflows.
+the underlying agent identity, messages, requests, dynamic timers and
+workflows. The plugin declares the `niwa-rin` agent skill so running
+`niwa skill install` installs matching guidance automatically when Rin is
+enabled.
 
 ## Add Rin to a source host
 
-Use the [Niwa source setup](https://github.com/niwa-labs/niwa#run-from-source)
+Use the [Niwa source setup](https://github.com/niwa-labs/niwa#run-it-from-source)
 and the sibling checkouts below. In the workspace's `host.ts`, import
 `addressingOf` and `rin` from
 `./rin/packages/rin/src/index.ts`. Bind a signed-in harness that supports
@@ -40,8 +45,8 @@ Restart the host, open Cockpit and choose Rin. To make Rin the default for
 `niwa agent attach`, also import `RIN_AGENT` and set `default: RIN_AGENT`
 alongside `roles` in the standard composition's `agents` options.
 The [package guide](packages/rin/README.md) explains how to set quiet hours,
-configure optional Telegram delivery and manage Rin's charter and module
-installation.
+configure optional Telegram delivery, use open cases and scheduled reminders,
+and manage Rin's charter and module installation.
 
 ## Develop from source
 
