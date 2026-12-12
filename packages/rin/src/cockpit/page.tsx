@@ -57,6 +57,7 @@ function Talk() {
   const [text, setText] = useState("");
   return (
     <form
+      data-slot="rin-talk"
       className="flex min-w-0 flex-wrap items-start gap-2"
       onSubmit={(event) => {
         event.preventDefault();
@@ -673,7 +674,7 @@ export function RinPage() {
           )}
           <Attention />
         </div>
-        <div className="desk-stack">
+        <div className="desk-stack" data-slot="rin-reference">
           <Section title="Поручения и обязательства">
             <Promises />
           </Section>
