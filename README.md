@@ -18,6 +18,9 @@ workflows. The plugin declares the `niwa-rin` agent skill so running
 `niwa skill install` installs matching guidance automatically when Rin is
 enabled.
 
+Version 0.4.0 is the current release. The [changelog](CHANGELOG.md) lists every
+version from the first.
+
 ## Add Rin to a source host
 
 Use the [Niwa source setup](https://github.com/niwa-labs/niwa#run-it-from-source)

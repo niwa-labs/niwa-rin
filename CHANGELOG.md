@@ -1,0 +1,40 @@
+# Changelog
+
+## 0.4.0 — 2026-12-12
+
+- Expose Niwa's dynamic timer actions (`timer.create`, `timer.list`,
+  `timer.get`, `timer.update`, `timer.pause`, `timer.resume`, `timer.remove`)
+  to Rin for standalone one-shot and recurring reminders, verify timer owner
+  provenance when routing `timer.fired` reminders as occasions, include the
+  due timestamp in the occasion key so recurring firings wake Rin while
+  replays stay idempotent, and label reminder occasions in the Rin Cockpit
+  page.
+- Sync the shared import-boundary graph with `@niwa-labs/apps` alongside
+  Niwa `0.7.0` and Niwa Plugins `0.4.0`.
+
+## 0.3.0 — 2026-12-10
+
+- Compact Rin read actions with bounded pagination and internal action flags,
+  request full detail in the Rin Cockpit view, and keep the history pager
+  visible.
+- Declare the `niwa-rin` companion skill on the Rin plugin for host-matched
+  skill discovery.
+- Sync the shared import-boundary graph with `@niwa-labs/harness-agy`.
+
+## 0.2.0 — 2026-12-09
+
+- Migrate Rin's state, queries, and handlers onto indexed Drizzle SQLite
+  tables with atomic handler writes, reactive durable-cursor flows, atomic
+  self-edit claims, and tighter internal handler guards, removing legacy
+  journal folds.
+- Share canonical action contracts with the Rin Cockpit UI and sync workspace
+  overrides and boundaries with `@niwa-labs/kv` and new harness packages.
+
+## 0.1.0 — 2026-11-22
+
+- Initial release of `@niwa-labs/rin`: personal agent character core,
+  owner-confirmed and auto-learned charter rules, quiet-hours and
+  safety-ceiling attention routing, open case tracking with deadline
+  occasions and automatic closure signals, memory/commitments/delegation
+  composition, hash-pinned `rin/` module installation, and the Cockpit `/rin`
+  surface.
