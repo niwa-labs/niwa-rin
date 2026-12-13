@@ -143,6 +143,20 @@ describe("check-boundaries", () => {
     expect(rules([root])).toEqual(["graph"]);
   });
 
+  test("keeps @niwa-labs/rin and @niwa-labs/continuity decoupled at compile time", () => {
+    const rinImportsContinuity = pkg("@niwa-labs/rin", `import "@niwa-labs/continuity/records";`, {
+      deps: { "@niwa-labs/continuity": "*" },
+    });
+    expect(rules([rinImportsContinuity])).toContain("manifest-dependency");
+    expect(rules([rinImportsContinuity])).toContain("graph");
+
+    const continuityImportsRin = pkg("@niwa-labs/continuity", `import "@niwa-labs/rin";`, {
+      deps: { "@niwa-labs/rin": "*" },
+    });
+    expect(rules([continuityImportsRin])).toContain("zone");
+    expect(rules([continuityImportsRin])).toContain("graph");
+  });
+
   test("lets tasks read message records but not the messages plugin itself", () => {
     const deps = { "@niwa-labs/messages": "workspace:*" };
     const ok = pkg("@niwa-labs/tasks", `import type { Message } from "@niwa-labs/messages/records";`, { deps });
