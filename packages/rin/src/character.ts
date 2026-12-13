@@ -100,6 +100,19 @@ His memory and other agents. When another agent needs what you remember, it gets
   return parts.join("\n\n");
 }
 
+/** Read-only Continuity actions visible to Rin when the optional Continuity plugin is present on the host. */
+export const CONTINUITY_READ_HANDS = [
+  "continuity.overview",
+  "continuity.workstream.list",
+  "continuity.workstream.get",
+  "continuity.changes.list",
+  "continuity.evidence.get",
+  "continuity.capsule.list",
+  "continuity.capsule.get",
+  "continuity.trigger.list",
+  "continuity.signal.list",
+] as const;
+
 /** The niwa actions Rin's sessions see: her attention, her tools, and the work she leads. */
 export const HANDS = [
   "rin.notice",
@@ -163,6 +176,7 @@ export const HANDS = [
   "history.list",
   "history.search",
   "history.read",
+  ...CONTINUITY_READ_HANDS,
 ] as const;
 
 /** What Rin's agent is made with. */

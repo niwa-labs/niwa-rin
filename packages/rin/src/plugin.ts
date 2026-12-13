@@ -71,6 +71,8 @@ import {
 } from "./attention.ts";
 import type { Ceiling, QuietHours } from "./attention.ts";
 import { caseKey, installCases, isCaseKey } from "./cases.ts";
+import { installContinuityAdapter, writeContinuityNoteIfUndecided } from "./continuity.ts";
+import type { RinContinuityOptions } from "./continuity.ts";
 import { DEFAULT_RULE_AFTER, charterText, correctionView, formatRule } from "./charter.ts";
 import type { Correction } from "./charter.ts";
 import { RIN_AGENT, rinDefinition } from "./character.ts";
@@ -182,6 +184,7 @@ import {
   SelfEditMode,
   SelfEditProposed,
   SelfEditSettled,
+  isContinuityKey,
   pluginInstall,
   rinAttend,
   rinAttention,
@@ -228,6 +231,8 @@ export interface RinOptions {
   readonly say?: string;
   /** How many corrections about one thing, not covered by a rule, ask her for one. Default: two. */
   readonly ruleAfter?: number;
+  /** Optional Continuity consumer adapter settings (proactiveDelivery defaults to false; overviewTimeoutMs defaults to 200). */
+  readonly continuity?: RinContinuityOptions;
 }
 
 /** A refusal of Rin's: a caller that is neither she nor the owner, or a decision that does not hold. */
@@ -382,6 +387,7 @@ export function rinPlugin(options: RinOptions): Plugin {
       output: z.object({
         occasion: OccasionId.optional(),
         status: z.enum(["opened", "repeated", "ended", "none"]),
+        duplicate: z.boolean().optional(),
       }),
     });
 
@@ -405,6 +411,7 @@ export function rinPlugin(options: RinOptions): Plugin {
         z.object({ kind: z.literal("unsure"), data: AttentionUnsure.schema }),
         z.object({ kind: z.literal("dropped"), data: AttentionDropped.schema }),
         z.object({ kind: z.literal("brought"), data: AttentionBrought.schema }),
+        z.object({ kind: z.literal("note"), occasion: OccasionId }),
       ]),
       output: z.void(),
     });
@@ -490,6 +497,9 @@ export function rinPlugin(options: RinOptions): Plugin {
                 break;
               case "brought":
                 writeAttentionBrought(tx.client, input.data, tx.emit(AttentionBrought, input.data).seq);
+                break;
+              case "note":
+                writeContinuityNoteIfUndecided(tx, input.occasion);
                 break;
             }
           });
@@ -692,12 +702,18 @@ export function rinPlugin(options: RinOptions): Plugin {
       from: TurnAuthor,
       seed: string,
     ): {
-      result: { occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" };
+      result: { occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none"; duplicate?: boolean };
       write?: (emit: <R>(type: RecordType<R>, data: R, key: string) => StoredRecord, target: DrizzleDb) => void;
     } => {
       const existing = findNotice(client, seed);
       if (existing !== undefined) {
-        return { result: { status: existing.status, ...(existing.occasion === undefined ? {} : { occasion: existing.occasion }) } };
+        return {
+          result: {
+            status: existing.status,
+            ...(existing.occasion === undefined ? {} : { occasion: existing.occasion }),
+            duplicate: true,
+          },
+        };
       }
       const openOccasion = findOpenOccasionByKey(client, input.key);
       const data = { key: input.key, notice: seed, text: input.text, from };
@@ -754,7 +770,7 @@ export function rinPlugin(options: RinOptions): Plugin {
       input: { key: string; kind: string; text: string; ends?: boolean },
       from: TurnAuthor,
       seed: string,
-    ): Promise<{ occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none" }> =>
+    ): Promise<{ occasion?: OccasionId; status: "opened" | "repeated" | "ended" | "none"; duplicate?: boolean }> =>
       ctx.call(rinInternalNotice, { ...input, from, seed });
 
     api.action(
@@ -770,7 +786,8 @@ export function rinPlugin(options: RinOptions): Plugin {
           return ctx.db.transaction((tx) => {
             const planned = planNotice(tx.client, input, from, seed);
             planned.write?.((type, data) => tx.emit(type, data), tx.client);
-            return planned.result;
+            const { duplicate: _duplicate, ...publicResult } = planned.result;
+            return publicResult;
           });
         },
       }),
@@ -800,6 +817,30 @@ export function rinPlugin(options: RinOptions): Plugin {
       },
     });
 
+    const continuity = installContinuityAdapter(api, {
+      ...(options.continuity === undefined ? {} : { options: options.continuity }),
+      quiet,
+      now,
+      whoIs,
+      journal,
+      cases,
+      noticeFromHandler: notice,
+      noticeFromService: (input, from, seed) =>
+        api.db.transaction((tx) => {
+          const planned = planNotice(tx.client, input, from, seed);
+          planned.write?.((type, data) => tx.emit(type, data), tx.client);
+          return planned.result;
+        }),
+      recordNoteFromHandler: async (ctx, occasion) => {
+        await ctx.call(rinInternalAttention, { kind: "note", occasion });
+      },
+      recordNoteFromService: (occasion) => {
+        api.db.transaction((tx) => {
+          writeContinuityNoteIfUndecided(tx, occasion);
+        });
+      },
+    });
+
     const caseStillOpen = (subject: Subject): boolean => {
       if (subject.kind !== "occasion") return true;
       const occasion = getOccasion(api.db.client, subject.occasion);
@@ -810,6 +851,7 @@ export function rinPlugin(options: RinOptions): Plugin {
     // not whoever noticed it: telling an agent is no right of theirs.
     api.on(OccasionOpened, { concurrency: { by: (data) => data.key } }, async (data, ctx, stored) => {
       if (!cases.hasOpenOccasion(data.key)) return;
+      if (isContinuityKey(data.key) && (!continuity.proactiveDelivery || !continuity.isDeliveryAllowed(data.key))) return;
       const occurrence = { key: data.key, occasion: data.occasion };
       const existing = getOccasion(api.db.client, data.occasion);
       const text = existing?.claimedText ?? [
@@ -933,6 +975,20 @@ export function rinPlugin(options: RinOptions): Plugin {
 
             return ctx.db.transaction((tx) => {
               if (!known(tx.client, input.subject)) throw new RinRefusal("unknown", "there is no such occasion that holds, or turn of hers");
+              if (input.subject.kind === "occasion") {
+                const occ = getOccasion(tx.client, input.subject.occasion);
+                if (occ !== undefined && isContinuityKey(occ.key)) {
+                  if (input.decision === "insist") {
+                    throw new RinRefusal("insist", "Continuity signals never generate insist decisions");
+                  }
+                  if (!continuity.proactiveDelivery && (input.decision === "next-contact" || input.decision === "now")) {
+                    throw new RinRefusal(
+                      "unreachable",
+                      "Proactive delivery for Continuity signals is disabled; keep as silent or note",
+                    );
+                  }
+                }
+              }
               const presented = hasPresentedAbout(tx.client, input.subject);
               if (input.decision === "now" || input.decision === "next-contact") {
                 const refused = repeatRefusal(presented);
@@ -978,6 +1034,23 @@ export function rinPlugin(options: RinOptions): Plugin {
     // the owner waits for his next contact, and she is told.
     api.on(AttentionSending, { id: "say" }, async (data, ctx) => {
       const rule = data.rule === undefined ? {} : { rule: data.rule };
+      if (data.subject.kind === "occasion") {
+        const occ = getOccasion(api.db.client, data.subject.occasion);
+        if (occ !== undefined && isContinuityKey(occ.key)) {
+          const verdict = await continuity.verifyBeforeSay(ctx, occ.key);
+          if (verdict === "drop") {
+            await ctx.call(rinInternalAttention, { kind: "dropped", data: { item: data.item, occasion: occ.occasion } });
+            return;
+          }
+          if (verdict === "hold") {
+            await ctx.call(rinInternalAttention, {
+              kind: "held",
+              data: { item: data.item, subject: data.subject, text: data.text, until: "contact", why: "undelivered", ...rule },
+            });
+            return;
+          }
+        }
+      }
       if (!claimSayAttempt(api.db.client, data.item)) {
         // Interrupted after delivery was already attempted: never send a second time.
         const why = "the outcome is not known";
@@ -1021,7 +1094,9 @@ export function rinPlugin(options: RinOptions): Plugin {
       serially(async () => {
         const said = getSaidWindowTimestamps(api.db.client, stored.at, ceiling.windowMs);
         const items = listHeldItems(api.db.client, { until: "quiet-end" }).filter(
-          (item) => item.occasionKey === undefined || cases.hasOpenOccasion(item.occasionKey),
+          (item) =>
+            item.occasionKey === undefined ||
+            (cases.hasOpenOccasion(item.occasionKey) && continuity.isDeliveryAllowed(item.occasionKey)),
         );
         for (const item of items) {
           const route = say === undefined ? { kind: "hold", why: "undelivered" } as const : sayNow({ at: stored.at, quiet, ceiling, said });
@@ -1047,7 +1122,9 @@ export function rinPlugin(options: RinOptions): Plugin {
     const bring = (ctx: HandlerContext, contact: Contact, before: number): Promise<void> =>
       serially(async () => {
         const items = listHeldItems(api.db.client, { beforeSeq: before }).filter(
-          (item) => item.occasionKey === undefined || cases.hasOpenOccasion(item.occasionKey),
+          (item) =>
+            item.occasionKey === undefined ||
+            (cases.hasOpenOccasion(item.occasionKey) && continuity.isDeliveryAllowed(item.occasionKey)),
         );
         if (items.length > 0) await ctx.call(rinInternalAttention, { kind: "brought", data: { items: items.map((item) => item.item), contact } });
       });
@@ -1747,6 +1824,10 @@ export function rinPlugin(options: RinOptions): Plugin {
               }
               sections.push(lines.join("\n"));
             }
+          }
+          const continuitySummary = await continuity.briefingSection(ctx);
+          if (continuitySummary !== "") {
+            sections.push(continuitySummary);
           }
           const full = sections.join("\n\n");
           const chunk = sliceFieldUtf8({

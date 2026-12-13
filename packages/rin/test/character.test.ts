@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { AgentDefinition } from "@niwa-labs/agent/records";
 
-import { CORE, HANDS, RIN_AGENT, coreDigest, rinDefinition } from "../src/character.ts";
+import { CONTINUITY_READ_HANDS, CORE, HANDS, RIN_AGENT, coreDigest, rinDefinition } from "../src/character.ts";
 
 /** The words of each version of the core. A changed text with the same version fails here: give it a new one. */
 const VERSIONS: Record<number, string> = { 1: "45ac4b7d9e0acb12" };
@@ -60,6 +60,50 @@ test("her hands include read-only local session and history discovery without se
     expect(definition.hands).toContain(hand);
   }
   for (const forbidden of ["session.start", "session.send", "session.resume", "session.end"] as const) {
+    expect(definition.hands).not.toContain(forbidden);
+  }
+});
+
+test("her hands include read-only Continuity actions without any mutating or review actions", () => {
+  const definition = rinDefinition({ harness: "claude" });
+  const expectedReadOnly = [
+    "continuity.overview",
+    "continuity.workstream.list",
+    "continuity.workstream.get",
+    "continuity.changes.list",
+    "continuity.evidence.get",
+    "continuity.capsule.list",
+    "continuity.capsule.get",
+    "continuity.trigger.list",
+    "continuity.signal.list",
+  ] as const;
+  expect([...CONTINUITY_READ_HANDS]).toEqual([...expectedReadOnly]);
+  for (const hand of expectedReadOnly) {
+    expect(HANDS).toContain(hand);
+    expect(definition.hands).toContain(hand);
+  }
+  for (const forbidden of [
+    "continuity.workstream.create",
+    "continuity.workstream.update",
+    "continuity.workstream.link",
+    "continuity.workstream.unlink",
+    "continuity.distill.configure",
+    "continuity.distill.run",
+    "continuity.trigger.create",
+    "continuity.trigger.arm",
+    "continuity.trigger.confirm",
+    "continuity.trigger.cancel",
+    "continuity.trigger.resolve",
+    "continuity.signal.snooze",
+    "continuity.signal.close",
+    "continuity.dream.run",
+    "continuity.dream.apply",
+    "continuity.dream.reject",
+    "session.message.send",
+    "rin.now",
+    "rin.overview",
+  ] as const) {
+    expect(HANDS).not.toContain(forbidden);
     expect(definition.hands).not.toContain(forbidden);
   }
 });

@@ -108,6 +108,65 @@ export {
   rinSelfInstall,
 };
 
+import {
+  ContinuityBoard,
+  ContinuityChange,
+  ContinuityDetector,
+  ContinuityFault,
+  ContinuityFaultCode,
+  ContinuityHealth,
+  ContinuityLine,
+  ContinuityRun,
+  ContinuityRunState,
+  ContinuitySignal,
+  ContinuitySignalChangedEnvelope,
+  ContinuitySignalState,
+  ContinuityViewChangedEnvelope,
+  ContinuityViewSection,
+  ContinuityWs,
+  ContinuityWsState,
+  CONTINUITY_KEY_PREFIX,
+  Now,
+  NowIn,
+  Personal,
+  PersonalItem,
+  RinFaultError,
+  continuityOccasionKey,
+  isContinuityKey,
+  parseContinuityOccasionKey,
+  rinNow,
+  rinOverview,
+} from "./now-contracts.ts";
+export {
+  ContinuityBoard,
+  ContinuityChange,
+  ContinuityDetector,
+  ContinuityFault,
+  ContinuityFaultCode,
+  ContinuityHealth,
+  ContinuityLine,
+  ContinuityRun,
+  ContinuityRunState,
+  ContinuitySignal,
+  ContinuitySignalChangedEnvelope,
+  ContinuitySignalState,
+  ContinuityViewChangedEnvelope,
+  ContinuityViewSection,
+  ContinuityWs,
+  ContinuityWsState,
+  CONTINUITY_KEY_PREFIX,
+  Now,
+  NowIn,
+  Personal,
+  PersonalItem,
+  RinFaultError,
+  continuityOccasionKey,
+  isContinuityKey,
+  parseContinuityOccasionKey,
+  rinNow,
+  rinOverview,
+};
+
 import { charterGuard, correctionStatus, editGuard, hasProposal, occasionGuard, ruleStatus } from "./admission.ts";
 
 // ---- attention ------------------------------------------------------------------------------------------------
@@ -363,6 +422,13 @@ export const SelfEditSettled = record(
   ),
 );
 
+/** Metadata-only invalidation signal emitted whenever Rin's personal `rin.now` projection changes. */
+export const RinNowChanged = record(
+  "rin.now.changed",
+  z.strictObject({ rev: z.int().positive() }),
+  { providerOnly: "rin" },
+);
+
 /** The record types Rin declares. */
 export const RIN_TYPES = [
   OccasionOpened,
@@ -389,6 +455,7 @@ export const RIN_TYPES = [
   SelfEditProposed,
   SelfEditClaimed,
   SelfEditSettled,
+  RinNowChanged,
 ] as const;
 
 // ---- actions --------------------------------------------------------------------------------------------------
