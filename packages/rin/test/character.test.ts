@@ -52,3 +52,14 @@ test("her hands and prompt include dynamic timer management for scheduled remind
   expect(definition.prompt).toContain("rin.attend");
   expect(definition.prompt).toContain("quiet hours");
 });
+
+test("her hands include read-only local session and history discovery without session control", () => {
+  const definition = rinDefinition({ harness: "claude" });
+  for (const hand of ["session.list", "session.get", "session.running", "session.read", "session.search", "history.list", "history.search", "history.read"] as const) {
+    expect(HANDS).toContain(hand);
+    expect(definition.hands).toContain(hand);
+  }
+  for (const forbidden of ["session.start", "session.send", "session.resume", "session.end"] as const) {
+    expect(definition.hands).not.toContain(forbidden);
+  }
+});
