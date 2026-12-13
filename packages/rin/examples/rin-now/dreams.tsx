@@ -6,6 +6,9 @@ import { Section } from "./shared/visibility/layout";
 import { WorkList, WorkRow } from "./shared/visibility/rows";
 import { DecisionList, DecisionCard } from "./shared/visibility/decisions";
 import { InlineError, EmptyState, PendingReceipt } from "./shared/visibility/states";
+import { Chip, Icon, Status } from "./shared/visibility/visual";
+import { cleanText } from "./shared/visibility/text";
+import { RawDisclosure } from "./shared/visibility/rows";
 import { Evidence } from "./evidence";
 import { label, plural, read } from "./host";
 
@@ -41,20 +44,26 @@ function Image({ image, title }: { image: Dict | null; title: string }) {
   const fact = image?.fact;
   return (
     <div>
-      <strong>{title}</strong>
-      <p>{image?.text || "Заметки не было"}</p>
+      <strong>
+        <Icon name={title === "Было" ? "minus" : "plus"} />
+        {title}
+      </strong>
+      <p className="clamp">{cleanText(image?.text, 400, "Заметки не было")}</p>
+      <RawDisclosure value={image?.text} caption="Полный текст" limit={110} />
       {image && (
         <small>
           {image.about === "owner" ? "Личное" : "Работа"} ·{" "}
           {image.placements
-            .map((x: Dict) => x.title + (x.context ? " — " + x.context : ""))
+            .map(
+              (x: Dict) => cleanText(x.title, 36) + (x.context ? " — " + cleanText(x.context, 48) : ""),
+            )
             .join(", ") || "Без страницы"}
         </small>
       )}
       {fact && (
         <small>
           Действует с {date(fact.validFrom) || "неизвестной даты"}
-          {fact.validTo ? " до " + date(fact.validTo) : ""} · {fact.context}
+          {fact.validTo ? " до " + date(fact.validTo) : ""} · {cleanText(fact.context)}
         </small>
       )}
     </div>
@@ -212,10 +221,14 @@ export function Review({ data, reload, stale }: { data: Dict; reload: () => void
   }
   return (
     <div data-protect={true}>
-      <p>
-        {date(run.startedAt)} · {label(run.state)} · {plural(ready.length)}
-      </p>
-      {run.reason && <small>{run.reason}</small>}
+      <div className="tags">
+        <Status value={label(run.state)} />
+        <Chip icon="clock">{date(run.startedAt)}</Chip>
+        <Chip icon="moon" color="blue">
+          {plural(ready.length)}
+        </Chip>
+      </div>
+      {run.reason && <small>{cleanText(run.reason)}</small>}
       {!ops.length && <EmptyState>Нет доступных изменений</EmptyState>}
       {[...groups]
         .sort(
@@ -235,7 +248,27 @@ export function Review({ data, reload, stale }: { data: Dict; reload: () => void
                     digest: run.digest,
                     ops: [o.id],
                   }}
-                  title={label(o.kind)}
+                  icon={
+                    ["blocked", "stale"].includes(o.state)
+                      ? "lock"
+                      : o.kind === "add"
+                        ? "plus"
+                        : o.kind === "revise"
+                          ? "edit"
+                          : o.kind === "supersede"
+                            ? "swap"
+                            : "link"
+                  }
+                  color={
+                    ["blocked", "stale"].includes(o.state)
+                      ? "gray"
+                      : o.kind === "add"
+                        ? "green"
+                        : o.kind === "supersede"
+                          ? "amber"
+                          : "blue"
+                  }
+                  title={o.kind === "revise" ? "Уточнение" : label(o.kind)}
                   detail={o.why}
                   meta={
                     o.discoveredAt
@@ -249,16 +282,17 @@ export function Review({ data, reload, stale }: { data: Dict; reload: () => void
                   </div>
                   <Evidence refs={o.refs} />
                   <Evidence refs={o.counters} caption="Встречное свидетельство" />
-                  <small>
-                    {Object.entries(o.checks)
-                      .map(
-                        ([k, v]) =>
-                          checks[k] +
-                          " — " +
-                          (v === "pass" ? "проверено" : v === "fail" ? "ошибка" : "нет данных"),
-                      )
-                      .join(" · ")}
-                  </small>
+                  <div className="tags">
+                    {Object.entries(o.checks).map(([k, v]) => (
+                      <Chip
+                        key={k}
+                        icon={v === "pass" ? "check" : v === "fail" ? "cross" : "question"}
+                        color={v === "pass" ? "green" : v === "fail" ? "red" : "gray"}
+                      >
+                        {checks[k] || cleanText(k)}
+                      </Chip>
+                    ))}
+                  </div>
                   {o.state === "staged" ? (
                     <label>
                       <input
@@ -278,7 +312,7 @@ export function Review({ data, reload, stale }: { data: Dict; reload: () => void
                   ) : (
                     <p>
                       {label(o.state)} ·{" "}
-                      {o.reason ||
+                      {cleanText(o.reason) ||
                         (["blocked", "stale"].includes(o.state)
                           ? "Требуется повторная проверка"
                           : "Решение зафиксировано")}

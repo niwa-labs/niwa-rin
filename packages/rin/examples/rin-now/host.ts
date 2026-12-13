@@ -1,3 +1,4 @@
+import { cleanText } from "./shared/visibility/text";
 import { all, call, code, denied, err, type Dict } from "./shared/visibility/bridge";
 export const read = (name: string, args: Dict = {}) => call("continuity." + name, args);
 export const list = (name: string, args: Dict = {}, first?: Dict) =>
@@ -11,7 +12,7 @@ export function mergeAttention(signals: Dict[], personal: Dict[] = []) {
 async function now() {
   let response: Dict;
   try {
-    response = await call("rin.now", { limit: 3 });
+    response = await call("rin.now", { limit: 6 });
   } catch (e: any) {
     if (
       denied(e) ||
@@ -22,15 +23,25 @@ async function now() {
       )
     )
       throw e;
-    response = { board: await read("overview", { limit: 3 }) };
+    response = { board: await read("overview", { limit: 6 }) };
   }
   const board = response.board;
   if (!board) return response;
   if (board.dreams.nextCursor)
-    board.dreams.items = await list("dream.list", { reviewOnly: true, limit: 3 }, board.dreams);
+    board.dreams.items = await list("dream.list", { reviewOnly: true, limit: 6 }, board.dreams);
   return response;
 }
 export async function load(page: string, id: string): Promise<Dict> {
+  if (!page) return now();
+  const [data, observation] = await Promise.all([
+    loadDetail(page, id),
+    read("overview", { limit: 1 })
+      .then((b) => b.health?.status)
+      .catch(() => "limited"),
+  ]);
+  return { ...data, observation };
+}
+async function loadDetail(page: string, id: string): Promise<Dict> {
   switch (page) {
     case "w": {
       const w = await read("workstream.get", { id });
@@ -89,22 +100,30 @@ export async function load(page: string, id: string): Promise<Dict> {
         throw Error("Получен неполный набор. Обновите предложения.");
       return { run, ops };
     }
+    case "lines":
+      return {};
     case "history": {
-      const [jobs, settings] = await Promise.all(
-        [read("distill.list", { limit: 10 }), read("distill.config")].map((p) =>
+      const [jobs, settings, recent] = await Promise.all(
+        [
+          read("distill.list", { limit: 10 }),
+          read("distill.config"),
+          read("changes.list", { since: 0, limit: 5 }),
+        ].map((p) =>
           p.catch((e) => {
             if (denied(e)) throw e;
             return { error: err(e) };
           }),
         ),
       );
-      return { jobs, settings };
+      return { jobs, settings, recent };
     }
     default:
       return now();
   }
 }
 export const labels: Record<string, string> = {
+  memory: "Память",
+  status: "Статус",
   active: "В работе",
   waiting: "Ожидает",
   done: "Завершено",
@@ -169,7 +188,7 @@ export const labels: Record<string, string> = {
   workflow: "Рабочий процесс",
   managed: "Под управлением Niwa",
 };
-export const label = (s: string) => labels[s] || s;
+export const label = (s: string) => (Object.hasOwn(labels, s) ? labels[s] : cleanText(s, 28));
 export const plural = (n: number) =>
   n +
   " " +
