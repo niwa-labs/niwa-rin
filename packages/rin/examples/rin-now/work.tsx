@@ -438,42 +438,48 @@ export function Stream({ data: w, reload }: { data: Dict; reload: () => void }) 
             )}
           </div>
         </Section>
-        {!!w.links.length && (
-          <Section title="Связанное" icon="link">
-            <div className="surface panel refs">
-              {w.links.map((x: Dict) => {
-                const content = (
-                  <Chip
-                    icon={
-                      x.kind === "commitment"
-                        ? "clock"
-                        : x.kind === "task"
-                          ? "decision"
-                          : x.kind === "artifact"
-                            ? "file"
-                            : "link"
-                    }
-                  >
-                    {cleanText(x.label, 50)}
-                  </Chip>
-                );
-                return x.kind === "stream" || (x.kind === "run" && host) ? (
-                  <button
-                    key={x.kind + x.ref}
-                    className="link"
-                    onClick={() =>
-                      x.kind === "run" ? host?.ui.openRun(x.ref) : go("/w/" + pathId(x.ref))
-                    }
-                  >
-                    {content}
-                  </button>
-                ) : (
-                  <span key={x.kind + x.ref}>{content}</span>
-                );
-              })}
-            </div>
-          </Section>
-        )}
+        {(() => {
+          const externalLinks = (w.links || []).filter(
+            (x: Dict) => x.kind !== "point" && x.kind !== "session",
+          );
+          if (!externalLinks.length) return null;
+          return (
+            <Section title="Связанное" icon="link">
+              <div className="surface panel refs">
+                {externalLinks.map((x: Dict) => {
+                  const content = (
+                    <Chip
+                      icon={
+                        x.kind === "commitment"
+                          ? "clock"
+                          : x.kind === "task"
+                            ? "decision"
+                            : x.kind === "artifact"
+                              ? "file"
+                              : "link"
+                      }
+                    >
+                      {cleanText(x.label, 50)}
+                    </Chip>
+                  );
+                  return x.kind === "stream" || (x.kind === "run" && host) ? (
+                    <button
+                      key={x.kind + x.ref}
+                      className="link"
+                      onClick={() =>
+                        x.kind === "run" ? host?.ui.openRun(x.ref) : go("/w/" + pathId(x.ref))
+                      }
+                    >
+                      {content}
+                    </button>
+                  ) : (
+                    <span key={x.kind + x.ref}>{content}</span>
+                  );
+                })}
+              </div>
+            </Section>
+          );
+        })()}
       </aside>
     </div>
   );
