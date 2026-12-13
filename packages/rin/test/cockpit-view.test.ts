@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import { attentionGroups, charterRows, conversationRows, ledAgents, tileText, whyText } from "../src/cockpit/view.ts";
+import { attentionGroups, charterRows, conversationRows, prependConversation, refreshConversation, ledAgents, tileText, whyText } from "../src/cockpit/view.ts";
 import type { AttentionItem as AttentionView, RuleItem as RuleView } from "../src/actions.ts";
 
 const item = (n: number, status: AttentionView["status"], extra: Partial<AttentionView> = {}): AttentionView => ({
@@ -76,4 +76,19 @@ test("the conversation reads oldest first, with where each of his messages stand
     ["Рин", "Done: two comments", undefined],
     ["Вы", "And the docs", "Ждёт обработки"],
   ]);
+});
+
+test("a live tail updates receipts without losing earlier messages or moving the history cursor", () => {
+  const row = (n: number) => ({ id: String(n), at: n, from: "owner" as const, text: String(n) });
+  const first = { messages: [row(3), row(4)], nextCursor: "before3" };
+  const page = { messages: [row(2), row(3)], nextCursor: "before2" };
+  const live = { messages: [{ ...row(4), delivery: "delivered" as const }, row(5)], nextCursor: "before4" };
+  const history = prependConversation(first, page, "before3");
+  const merged = refreshConversation(history, live);
+  expect(merged.messages.map(m => m.id)).toEqual(["2", "3", "4", "5"]);
+  expect(merged.messages[2]?.delivery).toBe("delivered");
+  expect(merged.nextCursor).toBe("before2");
+  expect(prependConversation(refreshConversation(first, live), page, "before3")).toEqual(merged);
+  expect(prependConversation(merged, page, "before3")).toBe(merged);
+  expect(refreshConversation(merged, { messages: [row(10)], nextCursor: "gap" }).nextCursor).toBe("gap");
 });

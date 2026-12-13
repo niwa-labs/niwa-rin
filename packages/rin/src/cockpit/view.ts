@@ -121,3 +121,23 @@ export function conversationRows(messages: readonly ConversationMessage[]): Conv
       ...(message.delivery === undefined ? {} : { state: DELIVERY[message.delivery] }),
     }));
 }
+
+export type ConversationWindow = { messages: readonly ConversationMessage[]; nextCursor?: string | undefined };
+
+/** A refreshed tail supersedes matching rows, including their delivery receipts.
+ * A disconnected tail must keep its own cursor so a gap can be paged through. */
+export function refreshConversation(previous: ConversationWindow, tail: ConversationWindow): ConversationWindow {
+  const first = tail.messages[0];
+  const overlap = first ? previous.messages.findIndex(row => row.id === first.id) : -1;
+  if (overlap < 0 || !tail.nextCursor) return tail;
+  return { messages: [...previous.messages.slice(0, overlap), ...tail.messages], nextCursor: previous.nextCursor };
+}
+
+export function prependConversation(window: ConversationWindow, older: ConversationWindow, cursor: string): ConversationWindow {
+  if (window.nextCursor !== cursor) return window;
+  const seen = new Set(window.messages.map(row => row.id));
+  return {
+    messages: [...older.messages.filter(row => !seen.has(row.id)), ...window.messages],
+    nextCursor: older.nextCursor === cursor ? undefined : older.nextCursor,
+  };
+}

@@ -7,7 +7,7 @@ import type { commitmentList } from "@niwa-labs/commitments/records";
 import type { memoryTop } from "@niwa-labs/memory/records";
 import { requestOpen } from "@niwa-labs/requests/records";
 import { EntityLink, PageLink, useAction, useCall, useViewer, recordList, useProjection, type ActionRefLike } from "@niwa-labs/cockpit-sdk";
-import { Button, CopyValue, FileRef, Markdown, PageHeading } from "@niwa-labs/ui-kit";
+import { Alert, Button, Card, ChatComposer, ChatDay, ChatMessage, ChatStatus, ChatViewport, CopyValue, EmptyState, FileRef, Markdown, PageHeading, Tabs, TabsContent, TabsList, TabsTrigger } from "@niwa-labs/ui-kit";
 import { z } from "zod";
 
 import {
@@ -23,7 +23,7 @@ import {
   type CaseView,
   type ItemStatus,
 } from "../actions.ts";
-import { attentionGroups, charterRows, conversationRows, ledAgents, tileText, whyText } from "./view.ts";
+import { attentionGroups, charterRows, conversationRows, prependConversation, refreshConversation, type ConversationWindow, ledAgents, tileText, whyText } from "./view.ts";
 
 // Cross-package `./records` entries that pull `sessions` (`node:os`) stay type-only in the browser bundle.
 function reference<T extends ActionRefLike<unknown, unknown>>(name: string): T {
@@ -41,40 +41,15 @@ const REPLY_ROUTE = { channel: "cockpit", conversation: RIN } as const;
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section className="desk-pane">
+    <Card>
       <h2>{title}</h2>
       {children}
-    </section>
+    </Card>
   );
 }
 
 function Quiet({ children }: { children: React.ReactNode }) {
   return <p className="text-sm text-muted-foreground">{children}</p>;
-}
-
-function Talk() {
-  const tell = useAction(tellAction);
-  const [text, setText] = useState("");
-  return (
-    <form
-      data-slot="rin-talk"
-      className="flex min-w-0 flex-wrap items-start gap-2"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const sent = text.trim();
-        if (sent === "" || tell.isPending) return;
-        tell.mutate({ agent: RIN, text: sent, replyTo: REPLY_ROUTE }, {
-          onSuccess: () => setText((current) => current.trim() === sent ? "" : current),
-        });
-      }}
-    >
-      <textarea className="min-h-16 min-w-0 flex-1 rounded-md border bg-background p-2 text-sm" aria-label="Написать Рин" value={text} placeholder="Написать Рин" onChange={(event) => setText(event.target.value)} />
-      <Button type="submit" size="sm" disabled={tell.isPending || text.trim() === ""}>
-        Отправить
-      </Button>
-      {tell.isError ? <span role="alert" className="text-xs text-destructive">{tell.error.message}</span> : null}
-    </form>
-  );
 }
 
 function Pager({
@@ -109,58 +84,68 @@ function Pager({
   );
 }
 
+const conversationInput = { conversation: REPLY_ROUTE.conversation, detail: "full", limit: 30 } as const;
+const suggestions = ["Что требует моего внимания?", "Какие дела открыты?", "Подведи итоги дня"];
+
 function Conversation() {
-  const [cursorStack, setCursorStack] = useState<string[]>([]);
-  const cursor = cursorStack.at(-1);
-  const conversation = useCall(
-    rinConversation,
-    {
-      conversation: REPLY_ROUTE.conversation,
-      detail: "full",
-      limit: 20,
-      ...(cursor === undefined ? {} : { cursor }),
-    },
-    { refreshOn: { types: ["message.sent", "agent.turn.delivered", "agent.turn.failed", "agent.turn.replied"] } },
-  );
-  if (conversation.isPending) return <Quiet>Загружаем…</Quiet>;
-  if (conversation.isError) return <p role="alert" className="text-sm text-destructive">{conversation.error.message}</p>;
-  const rows = conversationRows(conversation.data.messages);
-  if (rows.length === 0 && cursorStack.length === 0) {
-    return <Quiet>Сообщений пока нет. Напишите Рин, чтобы начать разговор.</Quiet>;
+  const viewer = useViewer();
+  const tell = useAction(tellAction);
+  const earlier = useAction(rinConversation);
+  const tail = useCall(rinConversation, conversationInput, {
+    refreshOn: { types: ["message.sent", "agent.turn.delivered", "agent.turn.failed", "agent.turn.replied"] },
+  });
+  const [history, setHistory] = useState<ConversationWindow>({ messages: [] });
+  const [latest, setLatest] = useState<typeof tail.data>();
+  if (tail.data && tail.data !== latest) {
+    setLatest(tail.data);
+    setHistory(current => refreshConversation(current, tail.data!));
   }
+  const cursor = history.nextCursor;
+  function loadEarlier() {
+    if (!cursor || earlier.isPending) return;
+    earlier.mutate({ ...conversationInput, cursor }, {
+      onSuccess: page => setHistory(current => prependConversation(current, page, cursor)),
+    });
+  }
+  const rows = conversationRows(history.messages);
+  const last = history.messages.at(-1);
+  const waiting = last?.from === "owner" && (last.delivery === "waiting" || last.delivery === "delivered");
   return (
-    <div className="flex flex-col gap-2">
-      <Pager
-        hasPrev={conversation.data.nextCursor !== undefined}
-        hasNext={cursorStack.length > 0}
-        prevLabel="Более ранние"
-        nextLabel="Новее"
-        onPrev={() => {
-          if (conversation.data.nextCursor !== undefined) {
-            setCursorStack((stack) => [...stack, conversation.data.nextCursor!]);
-          }
+    <section className="nw-rin-chat" aria-label="Разговор с Рин">
+      {tail.error && <Alert>{tail.error.message}</Alert>}
+      {earlier.error && <Alert>{earlier.error.message}</Alert>}
+      <ChatViewport
+        items={rows}
+        itemKey={row => row.id}
+        preserveScrollAnchor
+        onLoadEarlier={cursor ? loadEarlier : undefined}
+        loadingEarlier={earlier.isPending}
+        estimateSize={() => 128}
+        empty={tail.isPending ? "Загружаю разговор…" : !tail.error && (
+          <EmptyState title="С чего начнём?" icon={<span className="nw-rin-star" aria-hidden>✦</span>}>
+            <p>Напишите Рин или выберите подсказку ниже.</p>
+          </EmptyState>
+        )}
+        renderItem={(row, index) => {
+          const prev = rows[index - 1];
+          return (
+            <div data-slot="rin-message" data-who={row.who} data-turn={row.turn}>
+              {(!prev || new Date(prev.at).toDateString() !== new Date(row.at).toDateString()) && <ChatDay at={row.at} />}
+              <ChatMessage mine={row.who === "Вы"} text={row.text} author={row.who} at={row.at} status={row.state} />
+            </div>
+          );
         }}
-        onNext={() => setCursorStack((stack) => stack.slice(0, -1))}
       />
-      {rows.length === 0 ? (
-        <Quiet>На этой странице сообщений нет.</Quiet>
-      ) : (
-        <ul className="flex flex-col gap-2">
-          {rows.map((row) => (
-            <li key={row.id} data-slot="rin-message" data-who={row.who} data-turn={row.turn} className="flex min-w-0 flex-col rounded-lg border bg-card px-3 py-2">
-              <span className="text-sm">
-                <span className="font-medium">{row.who}</span>
-              </span>
-              <span className="whitespace-pre-wrap break-words text-sm">{row.text}</span>
-              <span className="text-xs text-muted-foreground">
-                {new Date(row.at).toLocaleString("ru")}
-                {row.state === undefined ? "" : ` · ${row.state}`}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
+      {waiting && <ChatStatus>{last.delivery === "waiting" ? "В очереди на обработку" : "Ждём ответа Рин"}</ChatStatus>}
+      {viewer.can(tellAction.name) && <ChatComposer
+        placeholder="Написать Рин"
+        suggestions={latest && !rows.length ? suggestions : undefined}
+        onSend={async text => {
+          await tell.mutateAsync({ agent: RIN, text, replyTo: REPLY_ROUTE });
+          void tail.refetch();
+        }}
+      />}
+    </section>
   );
 }
 
@@ -659,42 +644,39 @@ function SelfEdits() {
 
 export function RinPage() {
   const viewer = useViewer();
-  const { owner } = viewer;
+  const chat = viewer.owner && viewer.can(rinConversation.name);
+  const [context, setContext] = useState(false);
   return (
-    <article className="desk-page" data-slot="rin-page">
-      <PageHeading title="Рин" />
-      <div className="desk-split">
-        <div className="desk-stack">
-          <Questions />
-          {owner && (
-            <Section title="Разговор">
-              <Talk />
-              <Conversation />
-            </Section>
-          )}
-          <Attention />
-        </div>
-        <div className="desk-stack" data-slot="rin-reference">
-          <Section title="Поручения и обязательства">
-            <Promises />
-          </Section>
-          {owner && viewer.can(rinCaseList.name) && (
-            <Section title="Открытые дела">
-              <OpenCases />
-            </Section>
-          )}
-          <Section title="Устав">
-            <Charter />
-          </Section>
-          {owner && <SelfEdits />}
-          <details className="desk-pane">
-            <summary>Приоритетная память</summary>
-            <Memory />
-          </details>
-          <Section title="Агенты Рин">
-            <Agents />
-          </Section>
-        </div>
+    <article className="desk-page" data-slot="rin-page" data-workspace={chat} data-context={context}>
+      <PageHeading title="Рин">
+        {chat && <Button className="nw-rin-toggle" variant="outline" aria-controls="rin-context"
+          aria-expanded={context} onClick={() => setContext(!context)}>{context ? "К чату" : "Контекст"}</Button>}
+      </PageHeading>
+      <div className="nw-rin-layout">
+        {chat && <Conversation />}
+        <aside id="rin-context" aria-label="Контекст Рин">
+          <Tabs defaultValue="attention">
+            <TabsList aria-label="Разделы контекста">
+              <TabsTrigger value="attention">Внимание</TabsTrigger>
+              <TabsTrigger value="cases">Дела</TabsTrigger>
+              <TabsTrigger value="profile">О Рин</TabsTrigger>
+            </TabsList>
+            <TabsContent value="attention" keepMounted>
+              <Questions />
+              <Attention />
+            </TabsContent>
+            <TabsContent value="cases" keepMounted>
+              <Section title="Поручения и обязательства"><Promises /></Section>
+              {viewer.owner && viewer.can(rinCaseList.name) && <Section title="Открытые дела"><OpenCases /></Section>}
+            </TabsContent>
+            <TabsContent value="profile" keepMounted>
+              <Section title="Устав"><Charter /></Section>
+              {viewer.owner && <SelfEdits />}
+              <details className="desk-pane"><summary>Приоритетная память</summary><Memory /></details>
+              <Section title="Агенты Рин"><Agents /></Section>
+            </TabsContent>
+          </Tabs>
+        </aside>
       </div>
     </article>
   );
