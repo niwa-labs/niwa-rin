@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-14
 
 - Migrate `@niwa-labs/rin` off legacy `src/cockpit/` to surface slices
   (`rin.attention`, `rin.inbox`, `rin.cases`, `rin.proposals`, `rin.quiet`) and
