@@ -1,8 +1,24 @@
-// What Rin's page shows, without React: what waits for the owner, what she told him, her charter, the tile.
+// Pure view helpers for Rin's trusted UI screens, without React: attention grouping, charter sorting,
+// conversation window merging, and rin.now formatting.
 
 import { expect, test } from "bun:test";
 
-import { attentionGroups, charterRows, conversationRows, prependConversation, refreshConversation, ledAgents, tileText, whyText } from "../src/cockpit/view.ts";
+import {
+  attentionGroups,
+  charterRows,
+  cleanText,
+  conversationRows,
+  ledAgents,
+  mergeAttention,
+  pluralProposals,
+  prependConversation,
+  refreshConversation,
+  streamTitle,
+  tileText,
+  whyText,
+  workstreamStateLabel,
+} from "../src/ui/view.ts";
+import { rinUiModule } from "../src/ui/index.tsx";
 import type { AttentionItem as AttentionView, RuleItem as RuleView } from "../src/actions.ts";
 
 const item = (n: number, status: AttentionView["status"], extra: Partial<AttentionView> = {}): AttentionView => ({
@@ -15,7 +31,15 @@ const item = (n: number, status: AttentionView["status"], extra: Partial<Attenti
 });
 
 test("what waits comes first, then what she told him, then what is closed, newest first in each", () => {
-  const groups = attentionGroups([item(1, "said"), item(2, "held", { why: "next-contact" }), item(3, "dropped"), item(4, "sending"), item(5, "held", { why: "quiet-hours" }), item(6, "brought"), item(7, "dismissed")]);
+  const groups = attentionGroups([
+    item(1, "said"),
+    item(2, "held", { why: "next-contact" }),
+    item(3, "dropped"),
+    item(4, "sending"),
+    item(5, "held", { why: "quiet-hours" }),
+    item(6, "brought"),
+    item(7, "dismissed"),
+  ]);
   expect(groups.waiting.map((one) => one.text)).toEqual(["item 5", "item 4", "item 2"]);
   expect(groups.told.map((one) => one.text)).toEqual(["item 6", "item 1"]);
   expect(groups.closed.map((one) => one.text)).toEqual(["item 7", "item 3"]);
@@ -47,7 +71,13 @@ test("the charter shows what waits for his word first, then the rules, then the 
     status,
     correctionsCount: n,
   });
-  const rows = charterRows([rule(1, "ruled"), rule(2, "declined"), rule(3, "proposed"), rule(4, "retired"), rule(5, "learned")]);
+  const rows = charterRows([
+    rule(1, "ruled"),
+    rule(2, "declined"),
+    rule(3, "proposed"),
+    rule(4, "retired"),
+    rule(5, "learned"),
+  ]);
   expect(rows.map((row) => [row.text, row.label, row.corrections])).toEqual([
     ["rule 3", "Ждёт подтверждения", 3],
     ["rule 1", "Действует", 1],
@@ -85,10 +115,58 @@ test("a live tail updates receipts without losing earlier messages or moving the
   const live = { messages: [{ ...row(4), delivery: "delivered" as const }, row(5)], nextCursor: "before4" };
   const history = prependConversation(first, page, "before3");
   const merged = refreshConversation(history, live);
-  expect(merged.messages.map(m => m.id)).toEqual(["2", "3", "4", "5"]);
+  expect(merged.messages.map((m) => m.id)).toEqual(["2", "3", "4", "5"]);
   expect(merged.messages[2]?.delivery).toBe("delivered");
   expect(merged.nextCursor).toBe("before2");
   expect(prependConversation(refreshConversation(first, live), page, "before3")).toEqual(merged);
   expect(prependConversation(merged, page, "before3")).toBe(merged);
   expect(refreshConversation(merged, { messages: [row(10)], nextCursor: "gap" }).nextCursor).toBe("gap");
+});
+
+test("rin.now view helpers merge signals with personal items and humanize technical titles", () => {
+  const merged = mergeAttention(
+    [
+      {
+        id: "sig-1",
+        rev: 1,
+        stream: "ws-1",
+        detector: "promise",
+        title: "Follow up on release",
+        why: "Deadline approaching",
+        refs: ["ref-1"],
+        trigger: null,
+        state: "visible",
+        until: null,
+        changedAt: 1000,
+      },
+    ],
+    [
+      { kind: "commitment", id: "com-1", text: "Linked commitment", signalId: "sig-1", at: 1000 },
+      { kind: "attention", id: "att-1", text: "Standalone notice", signalId: null, at: 2000 },
+    ],
+  );
+  expect(merged.map((m) => m.id)).toEqual(["sig-1", "att-1"]);
+  expect(streamTitle({ title: '{"kind":"tool_call"}', goal: "Ship surface screens", delta: null })).toBe(
+    "Ship surface screens",
+  );
+  expect(cleanText('{"name":"run_command","summary":"Run unit tests"}')).toBe("Run unit tests");
+  expect(workstreamStateLabel({ state: "waiting", disputed: false })).toBe("Ожидает");
+  expect(workstreamStateLabel({ state: "active", disputed: true })).toBe("Есть спор");
+  expect(pluralProposals(1)).toBe("1 предложение");
+  expect(pluralProposals(3)).toBe("3 предложения");
+  expect(pluralProposals(5)).toBe("5 предложений");
+});
+
+test("trusted rinUiModule exports all 5 screens via defineScreen", () => {
+  expect(rinUiModule.id).toBe("rin");
+  expect(Object.keys(rinUiModule.screens).sort()).toEqual([
+    "rin.attention",
+    "rin.cases",
+    "rin.charter",
+    "rin.inbox",
+    "rin.now",
+  ]);
+  for (const screen of Object.values(rinUiModule.screens)) {
+    expect(typeof screen === "object" && screen !== null && "kind" in screen ? screen.kind : "").toBe("niwa.screen");
+  }
 });

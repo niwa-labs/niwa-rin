@@ -45,8 +45,9 @@ import {
   sliceFieldUtf8,
 } from "@niwa-labs/core";
 import type { Address, Caller, HandlerContext, JournalReader, OperationId, Principal, RecordType, StoredRecord } from "@niwa-labs/core";
-import { AGENT, COCKPIT_MODULE, plugin, trigger } from "@niwa-labs/plugin";
+import { AGENT, plugin, trigger } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginApi } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { z } from "zod";
 import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentDetached, AgentTurnDelivered, AgentTurnFailed, AgentTurnQueued, AgentTurnReplied, TurnAuthor, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
 import { CommitmentCancelled, CommitmentMade } from "@niwa-labs/commitments/records";
@@ -78,6 +79,7 @@ import type { Correction } from "./charter.ts";
 import { RIN_AGENT, rinDefinition } from "./character.ts";
 import type { Core } from "./character.ts";
 import { sessionNameOf } from "./presence.ts";
+import { createRinSurface } from "./surface.ts";
 import {
   RIN_MIGRATIONS,
   activeCharterRuleCount,
@@ -362,10 +364,18 @@ export function rinPlugin(options: RinOptions): Plugin {
     api.offer(AGENT_BRIEFING, { title: "What Rin holds for you", action: rinBriefing.name });
     // Her charter is read when each session starts.
     api.offer(AGENT_PROMPT_SECTION, { id: "charter", agent: RIN_AGENT, action: rinPromptCharter.name });
-    // Her page in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "rin", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
-
     const journal = (): JournalReader | undefined => api.journal?.();
+
+    const surface = createRinSurface({
+      getDb: () => (api.db.open ? api.db.client : undefined),
+      getJournal: journal,
+      quiet,
+      ceiling,
+      uiEntry: fileURLToPath(new URL("./ui/index.tsx", import.meta.url)),
+    });
+    for (const source of surface.allSources) api.offer(SURFACE_SOURCE, source);
+    for (const slice of surface.allSlices) api.offer(GLANCE_SLICE, slice);
+    api.offer(UI_MODULE, surface.uiModule);
 
     const requireHandler = (caller: Caller): void => {
       if (caller.kind !== "handler" || !String(caller.handler).startsWith("rin/")) {
@@ -2413,6 +2423,7 @@ export function rinPlugin(options: RinOptions): Plugin {
       api.db.transaction((tx) => {
         setCharterRuleRequest(tx.client, data.rule, asked.id);
       });
+      surface.notifyProposalChanged(data.rule);
       const already = terminalRequestEvent(asked.id);
       if (already !== undefined) {
         await settleCharterRule(ctx, data, verdictOf(already));
@@ -2511,6 +2522,7 @@ export function rinPlugin(options: RinOptions): Plugin {
         api.db.transaction((tx) => {
           setSelfEditRequest(tx.client, data.edit, asked.id);
         });
+        surface.notifyProposalChanged(data.edit);
         const already = terminalRequestEvent(asked.id);
         if (already !== undefined && getSelfEdit(api.db.client, data.edit)?.status === "pending") {
           const verdict = verdictOf(already);

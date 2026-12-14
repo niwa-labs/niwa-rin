@@ -5,11 +5,11 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./cockpit": "./src/cockpit/index.tsx"
+    "./surface": "./src/surface.ts",
+    "./ui": "./src/ui/index.tsx"
   },
   "dependencies": {
     "@niwa-labs/agent": "*",
-    "@niwa-labs/cockpit-sdk": "*",
     "@niwa-labs/commitments": "*",
     "@niwa-labs/core": "*",
     "@niwa-labs/delegate": "*",
@@ -19,7 +19,9 @@
     "@niwa-labs/plugin": "*",
     "@niwa-labs/requests": "*",
     "@niwa-labs/script": "*",
+    "@niwa-labs/surface": "*",
     "@niwa-labs/timer": "*",
+    "@niwa-labs/ui": "*",
     "@niwa-labs/ui-kit": "*",
     "@niwa-labs/workflow": "*",
     "drizzle-orm": "^0.45.4",

@@ -16,7 +16,6 @@
       "version": "0.4.0",
       "dependencies": {
         "@niwa-labs/agent": "*",
-        "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/commitments": "*",
         "@niwa-labs/core": "*",
         "@niwa-labs/delegate": "*",
@@ -26,7 +25,9 @@
         "@niwa-labs/plugin": "*",
         "@niwa-labs/requests": "*",
         "@niwa-labs/script": "*",
+        "@niwa-labs/surface": "*",
         "@niwa-labs/timer": "*",
+        "@niwa-labs/ui": "*",
         "@niwa-labs/ui-kit": "*",
         "@niwa-labs/workflow": "*",
         "drizzle-orm": "^0.45.4",
@@ -48,9 +49,9 @@
     },
   },
   "overrides": {
+    "@niwa-labs/adapters": "link:../niwa/packages/adapters",
     "@niwa-labs/agent": "link:../niwa/packages/agent",
     "@niwa-labs/client": "link:../niwa/packages/client",
-    "@niwa-labs/cockpit-sdk": "link:../niwa/packages/cockpit-sdk",
     "@niwa-labs/commitments": "link:../plugins/packages/commitments",
     "@niwa-labs/core": "link:../niwa/packages/core",
     "@niwa-labs/delegate": "link:../plugins/packages/delegate",
@@ -67,17 +68,18 @@
     "@niwa-labs/sandbox": "link:../niwa/packages/sandbox",
     "@niwa-labs/script": "link:../niwa/packages/script",
     "@niwa-labs/sessions": "link:../niwa/packages/sessions",
+    "@niwa-labs/surface": "link:../niwa/packages/surface",
     "@niwa-labs/tasks": "link:../niwa/packages/tasks",
     "@niwa-labs/testing": "link:../niwa/packages/testing",
     "@niwa-labs/timer": "link:../niwa/packages/timer",
+    "@niwa-labs/tui": "link:../niwa/packages/tui",
+    "@niwa-labs/ui": "link:../niwa/packages/ui",
     "@niwa-labs/ui-kit": "link:../niwa/packages/ui-kit",
     "@niwa-labs/workflow": "link:../niwa/packages/workflow",
     "drizzle-orm": "link:../niwa/packages/plugin/node_modules/drizzle-orm",
   },
   "packages": {
     "@niwa-labs/agent": ["@niwa-labs/agent@link:../niwa/packages/agent", {}],
-
-    "@niwa-labs/cockpit-sdk": ["@niwa-labs/cockpit-sdk@link:../niwa/packages/cockpit-sdk", {}],
 
     "@niwa-labs/commitments": ["@niwa-labs/commitments@link:../plugins/packages/commitments", {}],
 
@@ -99,9 +101,13 @@
 
     "@niwa-labs/script": ["@niwa-labs/script@link:../niwa/packages/script", {}],
 
+    "@niwa-labs/surface": ["@niwa-labs/surface@link:../niwa/packages/surface", {}],
+
     "@niwa-labs/testing": ["@niwa-labs/testing@link:../niwa/packages/testing", {}],
 
     "@niwa-labs/timer": ["@niwa-labs/timer@link:../niwa/packages/timer", {}],
+
+    "@niwa-labs/ui": ["@niwa-labs/ui@link:../niwa/packages/ui", {}],
 
     "@niwa-labs/ui-kit": ["@niwa-labs/ui-kit@link:../niwa/packages/ui-kit", {}],
 
