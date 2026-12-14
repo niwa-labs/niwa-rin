@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+- Migrate `@niwa-labs/rin` off legacy `src/cockpit/` and
+  `@niwa-labs/cockpit-sdk` to server-side `SURFACE_SOURCE` and `GLANCE_SLICE`
+  exports (`rin.attention`, `rin.inbox`, `rin.cases`, `rin.proposals` with
+  canonical `request:<id>` deduplication, and `rin.quiet`) and trusted
+  `@niwa-labs/ui` studio screens (`rin.now`, `rin.attention`, `rin.inbox`
+  with bottom-composer owner conversation and undecided inbox turns,
+  `rin.cases` with inline case tracking, and `rin.charter` with Rules,
+  Corrections, Self-Edits, and About tabs).
+- Add a standalone `Rin Now` Niwa App example under
+  `packages/rin/examples/rin-now/` (with visual cards, timeline, inline
+  session messaging, and response-fingerprint stale-banner suppression) and
+  carry safe text guards and internal `point`/`session` link filtering into
+  the trusted `rin.now` studio screen.
+- Add an optional, zero-dependency Continuity consumer adapter
+  (`RinOptions.continuity`) exposing owner-only `rin.now` and its alias
+  `rin.overview` (returning merged personal attention, cases, and
+  commitments alongside the Continuity board, or `personal-only` on timeout
+  or unavailability), coalesced `rin.now.changed` invalidation, bounded
+  Continuity context in `rin.briefing`, safe note-only default signal
+  bridging with promise deduplication and pre-send verification, and nine
+  read-only `continuity.*` action grants (`overview`,
+  `workstream.{list,get}`, `changes.list`, `evidence.get`,
+  `capsule.{list,get}`, `trigger.list`, `signal.list`).
+- Grant Rin read-only access to local session listings and history
+  (`session.list`, `session.get`, `session.running`, `history.list`,
+  `history.search`, `history.read`, alongside existing `session.read` and
+  `session.search`, keeping session-control mutations excluded) and add an
+  operational instruction in `workText()` to use feminine grammatical gender
+  (she/her) in gendered languages.
+- Sync `scripts/check-boundaries.ts` and workspace overrides with
+  `@niwa-labs/cass`, `@niwa-labs/continuity`, `@niwa-labs/swarm`,
+  `@niwa-labs/client/lite`, `@niwa-labs/surface`, `@niwa-labs/ui`,
+  `@niwa-labs/adapters`, and `@niwa-labs/tui`, removing
+  `@niwa-labs/cockpit-sdk`.
+
 ## 0.4.0 — 2026-12-12
 
 - Expose Niwa's dynamic timer actions (`timer.create`, `timer.list`,
