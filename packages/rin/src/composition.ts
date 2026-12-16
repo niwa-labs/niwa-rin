@@ -12,6 +12,7 @@
  * ```
  */
 
+import { personalInitiative } from "./initiative.ts";
 import { commitments } from "@niwa-labs/commitments";
 import { delegate } from "@niwa-labs/delegate";
 import type { DelegateOptions } from "@niwa-labs/delegate";
@@ -65,6 +66,7 @@ export function rin(options: RinCompositionOptions): Plugin[] {
       ...(options.judgeWaitMs === undefined ? {} : { judgeWaitMs: options.judgeWaitMs }),
     }),
     rinPlugin(options),
+    ...(options.initiative ? [personalInitiative(bind, options.initiative)] : []),
   ];
 }
 

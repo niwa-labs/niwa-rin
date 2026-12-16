@@ -20,8 +20,10 @@
   "overrides": {
     "@niwa-labs/adapters": "link:../niwa/packages/adapters",
     "@niwa-labs/agent": "link:../niwa/packages/agent",
+    "@niwa-labs/apps": "link:../plugins/packages/apps",
     "@niwa-labs/client": "link:../niwa/packages/client",
     "@niwa-labs/commitments": "link:../plugins/packages/commitments",
+    "@niwa-labs/initiative": "link:../plugins/packages/initiative",
     "@niwa-labs/core": "link:../niwa/packages/core",
     "@niwa-labs/decision": "link:../niwa/packages/decision",
     "@niwa-labs/delegate": "link:../plugins/packages/delegate",

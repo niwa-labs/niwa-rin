@@ -11,6 +11,7 @@
   "dependencies": {
     "@niwa-labs/agent": "*",
     "@niwa-labs/commitments": "*",
+    "@niwa-labs/initiative": "*",
     "@niwa-labs/core": "*",
     "@niwa-labs/delegate": "*",
     "@niwa-labs/history": "*",

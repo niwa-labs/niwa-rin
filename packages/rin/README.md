@@ -182,3 +182,66 @@ messages with where each stands, and what she wrote to him), writing to her, wha
 and told, her charter, her promises, the top of her memory and the agents she
 leads. The owner can see and close open cases on the page. A home tile shows
 what waits for the owner.
+
+## Optional personal initiative
+
+Pass the following fixture configuration as the initiative option of rin().
+The composition installs the plugin once, after Rin declares the case records.
+The previous composition stays unchanged when the option is absent.
+
+```ts
+const initiative = {
+  owner: "fixture-alice",
+  caseReview: { subject: "Release follow-up", enabled: () => true },
+};
+```
+
+Only an exact owner-created case subject and matching owner commitment to Rin
+participate. The projection uses fixed labels and opaque IDs. The second case
+proposes tracking future closures. The owner can inspect initiative.view and
+confirm with initiative.decide({rule,allow:true}). An authorized subsequent
+case gets one closure duty. Its receipt is the original rin.case.closed record
+ID. Case timers and quiet hours stay with Rin. Initiative attention opens and
+ends one occasion, using the normal decision and delivery path. Do not copy
+a remote assignment into a second case.
+
+For optional corporate delegation use the stateless Astra MCP endpoint
+and the owner's token from trusted host configuration.
+
+```ts
+import { astraHttp, personalInitiative } from "@niwa-labs/rin";
+
+const plugin = personalInitiative(bind, {
+  owner,
+  astra: {
+    call: astraHttp({ url: "https://astra.example.org/astra/mcp", token: readOwnerToken }),
+    authorized: isExplicitAssignmentForThisOwnerAndEndpoint,
+  },
+});
+```
+
+Supply a token reader returning the raw token per call, and a policy
+checking the exact assignment and destination before every submit or poll.
+Keep both outside model inputs. The adapter sends one JSON-RPC POST,
+rejects redirects, bounds responses to 64 KiB and limits HTTP to 15 seconds.
+Only loopback IPs can use plain HTTP. Hosts with a user-bound MCP client
+can supply their own astra.call(tool,args,signal) instead.
+
+initiative.delegate sends only key, subject, expected and optional dueAt.
+Astra executes the work. initiative.refresh and timer polls read the same
+key. The adapter verifies the returned terms and requires proof of completion.
+Unknown results remain visible for reconciliation, including after a restart.
+Neither a repeated delegate nor a timeout sends another submit. Revoking the
+assignment stops further transport calls. No live client is configured here.
+
+Run bun test packages/rin/test/initiative.test.ts packages/rin/test/astra-mcp.test.ts
+to exercise the isolated host and fixture transport.
+
+An optional initiative.observer accepts the shared Observer contract. Use
+sessionObserver from @niwa-labs/initiative with a restricted Niwa client
+and isolated native structured-output harness as described in its README.
+Rin further restricts every source to the configured owner and checks the
+caseReview switch again. The built-in mapper passes opaque identifiers
+and fixed descriptions only. To support broader reasoning supply explicit
+additional sources with bounded evidence selected by the owner. Never feed
+a whole inbox or transcript. Omit the observer to make no model calls.

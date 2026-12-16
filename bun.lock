@@ -20,6 +20,7 @@
         "@niwa-labs/core": "*",
         "@niwa-labs/delegate": "*",
         "@niwa-labs/history": "*",
+        "@niwa-labs/initiative": "*",
         "@niwa-labs/memory": "*",
         "@niwa-labs/messages": "*",
         "@niwa-labs/plugin": "*",
@@ -51,6 +52,7 @@
   "overrides": {
     "@niwa-labs/adapters": "link:../niwa/packages/adapters",
     "@niwa-labs/agent": "link:../niwa/packages/agent",
+    "@niwa-labs/apps": "link:../plugins/packages/apps",
     "@niwa-labs/client": "link:../niwa/packages/client",
     "@niwa-labs/commitments": "link:../plugins/packages/commitments",
     "@niwa-labs/core": "link:../niwa/packages/core",
@@ -61,6 +63,7 @@
     "@niwa-labs/harness": "link:../niwa/packages/harness",
     "@niwa-labs/history": "link:../niwa/packages/history",
     "@niwa-labs/host": "link:../niwa/packages/host",
+    "@niwa-labs/initiative": "link:../plugins/packages/initiative",
     "@niwa-labs/kv": "link:../niwa/packages/kv",
     "@niwa-labs/memory": "link:../plugins/packages/memory",
     "@niwa-labs/messages": "link:../niwa/packages/messages",
@@ -89,6 +92,8 @@
     "@niwa-labs/delegate": ["@niwa-labs/delegate@link:../plugins/packages/delegate", {}],
 
     "@niwa-labs/history": ["@niwa-labs/history@link:../niwa/packages/history", {}],
+
+    "@niwa-labs/initiative": ["@niwa-labs/initiative@link:../plugins/packages/initiative", {}],
 
     "@niwa-labs/memory": ["@niwa-labs/memory@link:../plugins/packages/memory", {}],
 

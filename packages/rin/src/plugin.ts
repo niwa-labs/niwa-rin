@@ -1,3 +1,5 @@
+import { Attention as InitiativeAttention } from "@niwa-labs/initiative/records";
+import type { PersonalInitiative } from "./initiative.ts";
 /**
  * The Rin plugin: her definition, her attention, the corrections she learns from and her charter, on a host.
  *
@@ -209,6 +211,7 @@ import type { AttentionItem, Contact, NoteChange, OccasionItem, RuleId, SelfEdit
 
 /** What the Rin plugin is made with. */
 export interface RinOptions {
+  readonly initiative?: PersonalInitiative;
   /**
    * The address a caller speaks as: the binding the composition gives the messages module, so a session of Rin
    * speaks as `agent:rin` and the owner's client as the owner.
@@ -334,6 +337,7 @@ export function rinPlugin(options: RinOptions): Plugin {
   const selfEdit = SelfEditMode.parse(options.selfEdit ?? "off");
   const charterMode = CharterMode.parse(options.charterMode ?? "ask");
   const definition = rinDefinition({
+    initiative: options.initiative,
     ...(options.harness === undefined ? {} : { harness: options.harness }),
     ...(options.role === undefined ? {} : { role: options.role }),
     selfEdit,
@@ -879,6 +883,18 @@ export function rinPlugin(options: RinOptions): Plugin {
       await ctx.call(agentNotify, { agent: RIN_AGENT, text });
       await ctx.call(rinInternalOccasion, { kind: "notified", data: occurrence });
     });
+
+    if (options.initiative?.modules?.attention !== false && options.initiative) {
+      const owner = options.initiative.owner;
+      api.on(InitiativeAttention, { id: "initiative-attention" }, async (event, ctx, stored) => {
+        if (event.namespace !== "rin" || event.user !== owner) return;
+        const key = "initiative:" + new Bun.CryptoHasher("sha256").update(JSON.stringify([owner, event.key])).digest("hex");
+        const detail = event.subject + "\n" + event.reason;
+        const text = detail.length <= 2000 ? detail :
+          event.subject + "\n" + detail.length + " chars. Read initiative.get with key " + event.key;
+        await notice(ctx, { key, kind: "initiative", text, ends: !event.open }, { kind: "niwa", by: "initiative" }, String(stored.id));
+      });
+    }
 
     // An agent she leads that cannot be reached is an occasion; it ends when a turn reaches it again.
     api.on(AgentTurnFailed, { id: "stuck-agent" }, async (data, ctx, stored) => {

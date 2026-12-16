@@ -94,7 +94,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   // Zone I: needs no host; at most the contracts entry of core.
   "@niwa-labs/script": { ...lib(), entries: [".", "./api"] },
   "@niwa-labs/flow": lib({ "@niwa-labs/script": "*" }),
-  "@niwa-labs/harness": lib({ ...CONTRACTS, "@niwa-labs/sandbox": "*" }),
+  "@niwa-labs/harness": { ...lib({ ...CONTRACTS, "@niwa-labs/sandbox": "*" }), entries: [".", "./options"] },
   "@niwa-labs/acp": lib({ ...CONTRACTS, "@niwa-labs/harness": "*" }),
   "@niwa-labs/harness-agy": lib({ ...KIND_DEPS, "@niwa-labs/acp": "*" }),
   "@niwa-labs/harness-claude": lib(KIND_DEPS),
@@ -278,6 +278,13 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/timer": RECORDS,
   }),
   "@niwa-labs/forge": extraPlugin({}, PLUGIN_FLOW),
+  "@niwa-labs/gate": extraPlugin({
+    "@niwa-labs/decision": RECORDS,
+    "@niwa-labs/git": RECORDS,
+    "@niwa-labs/requests": RECORDS,
+    "@niwa-labs/sessions": RECORDS,
+  }),
+  "@niwa-labs/initiative": extraPlugin({ "@niwa-labs/timer": RECORDS, "@niwa-labs/apps": RECORDS }),
   "@niwa-labs/watch": extraPlugin(),
   "@niwa-labs/triage": extraPlugin({
     "@niwa-labs/requests": RECORDS,
@@ -329,6 +336,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
       {
         "@niwa-labs/agent": "*",
         "@niwa-labs/memory": "*",
+        "@niwa-labs/initiative": "*",
         "@niwa-labs/commitments": "*",
         "@niwa-labs/delegate": "*",
         "@niwa-labs/history": "*",
@@ -351,6 +359,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     ...leaf(
       "composition",
       {
+        "@niwa-labs/harness": ["./options"],
         "@niwa-labs/sessions": RECORDS,
         "@niwa-labs/workflow": RECORDS,
         "@niwa-labs/flow": "*",
@@ -374,6 +383,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     ...leaf(
       "composition",
       {
+        "@niwa-labs/harness": ["./options"],
         "@niwa-labs/upstream-map": "*",
         "@niwa-labs/surface": "*",
         ...SCRIPT_TYPES,

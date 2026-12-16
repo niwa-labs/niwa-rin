@@ -181,6 +181,7 @@ export const HANDS = [
 
 /** What Rin's agent is made with. */
 export interface RinDefinitionOptions {
+  readonly initiative?: import("./initiative.ts").PersonalInitiative;
   /** The harness installation her sessions run on, or the role the composition maps to one: exactly one. */
   readonly harness?: string;
   readonly role?: string;
@@ -205,9 +206,14 @@ export function rinDefinition(options: RinDefinitionOptions): AgentOffer {
     name: RIN_AGENT,
     ...seat,
     character: (options.core ?? CORE).text,
-    prompt: workText({ selfEdit, charterMode }),
+    prompt: workText({ selfEdit, charterMode }) + (options.initiative?.astra
+      ? "\nUse initiative.delegate only for exact owner-authorized assignments. Astra alone executes them. Reconcile with initiative.refresh. Never repeat an uncertain delivery or create another case for it."
+      : ""),
     hands: [
       ...HANDS,
+      ...(options.initiative ? ["initiative.view"] : []),
+      ...(options.initiative && options.initiative.modules?.duty !== false ? ["initiative.get"] : []),
+      ...(options.initiative?.astra && options.initiative.modules?.duty !== false ? ["initiative.delegate", "initiative.refresh"] : []),
       ...(charterMode === "auto" ? ["rin.charter.learn"] : []),
       ...(selfEdit !== "off" ? ["rin.self.install"] : []),
     ],
