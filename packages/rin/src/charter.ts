@@ -6,8 +6,8 @@
  * records and authority.
  */
 
-import { previewText } from "@niwa-labs/core";
-import type { TurnAuthor } from "@niwa-labs/agent/records";
+import { previewText } from "@niwa-labs/niwa/core";
+import type { TurnAuthor } from "@niwa-labs/niwa/agent/records";
 import type { CommunicationPreference, CorrectionId, CorrectionItem, NoteChange, RuleId, RuleItem, Topic } from "./records.ts";
 
 /** How many corrections about one thing, not yet covered, make a rule due. */

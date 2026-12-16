@@ -1,8 +1,8 @@
 /**
- * Trusted browser UI bundle for `@niwa-labs/rin`: Rin's Studio screens exported via `defineScreen`.
+ * Trusted browser UI bundle for `@niwa-labs/niwa-rin`: Rin's Studio screens exported via `defineScreen`.
  */
 
-import { defineScreen, type UiModuleBundle } from "@niwa-labs/ui";
+import { defineScreen, type UiModuleBundle } from "@niwa-labs/niwa/ui";
 
 import { RinAttentionScreen, type RinAttentionParams } from "./attention-screen.tsx";
 import { RinCasesScreen, type RinCasesParams } from "./cases-screen.tsx";

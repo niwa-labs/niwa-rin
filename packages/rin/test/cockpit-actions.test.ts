@@ -4,11 +4,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 
-import { agents } from "@niwa-labs/agent";
-import { actionName } from "@niwa-labs/core";
-import { memory } from "@niwa-labs/memory";
-import { plugin } from "@niwa-labs/plugin";
-import { requests } from "@niwa-labs/requests";
+import { agents } from "@niwa-labs/niwa/agent";
+import { actionName } from "@niwa-labs/niwa/core";
+import { memory } from "@niwa-labs/niwa-memory";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { requests } from "@niwa-labs/niwa/requests";
 import {
   GLANCE_SLICE,
   SURFACE_SOURCE,
@@ -16,9 +16,9 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
-import { createNiwa, messages, sessions, tempHome, timers } from "@niwa-labs/testing";
-import { RunFinished, RunStarted } from "@niwa-labs/workflow/records";
+} from "@niwa-labs/niwa/surface/contract";
+import { createNiwa, messages, sessions, tempHome, timers } from "@niwa-labs/niwa/testing";
+import { RunFinished, RunStarted } from "@niwa-labs/niwa/workflow/records";
 
 import { rinPlugin } from "../src/plugin.ts";
 import rinUiModule from "../src/ui/index.tsx";

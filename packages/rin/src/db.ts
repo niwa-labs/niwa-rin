@@ -6,11 +6,11 @@
 import { and, asc, count, desc, eq, gt, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-import type { StoredRecord } from "@niwa-labs/core";
-import type { DrizzleDb, PluginMigration } from "@niwa-labs/plugin";
-import type { TurnAuthor } from "@niwa-labs/agent/records";
-import { contentText } from "@niwa-labs/messages/records";
-import type { Message } from "@niwa-labs/messages/records";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
+import type { DrizzleDb, PluginMigration } from "@niwa-labs/niwa/plugin";
+import type { TurnAuthor } from "@niwa-labs/niwa/agent/records";
+import { contentText } from "@niwa-labs/niwa/messages/records";
+import type { Message } from "@niwa-labs/niwa/messages/records";
 
 import type { CaseId, CaseSignal } from "./case-records.ts";
 import { CHARTER_RULE_TRANSITIONS, COMMUNICATION_TEXT } from "./charter.ts";

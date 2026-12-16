@@ -6,13 +6,13 @@ import { Database } from "bun:sqlite";
 import { cp } from "node:fs/promises";
 import { z } from "zod";
 
-import { JOURNAL_FILE, action, actionRef, grant, principalOf } from "@niwa-labs/core";
-import type { Address, Caller, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
-import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/memory/records";
-import { requests } from "@niwa-labs/requests";
+import { JOURNAL_FILE, action, actionRef, grant, principalOf } from "@niwa-labs/niwa/core";
+import type { Address, Caller, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/niwa/agent/records";
+import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/niwa-memory/records";
+import { requests } from "@niwa-labs/niwa/requests";
 import {
   timer,
   timerCreate,
@@ -23,11 +23,11 @@ import {
   timerRemove,
   timerResume,
   timerUpdate,
-} from "@niwa-labs/timer";
-import type { ScheduledTimerTrigger, TimerDef } from "@niwa-labs/timer";
-import { RunFinished, RunRequested, RunStarted } from "@niwa-labs/workflow/records";
-import { connect, connectAsOwner, createNiwa, eventually, messages, tempHome, testClock, timers } from "@niwa-labs/testing";
-import type { NiwaApi, TestClock } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/timer";
+import type { ScheduledTimerTrigger, TimerDef } from "@niwa-labs/niwa/timer";
+import { RunFinished, RunRequested, RunStarted } from "@niwa-labs/niwa/workflow/records";
+import { connect, connectAsOwner, createNiwa, eventually, messages, tempHome, testClock, timers } from "@niwa-labs/niwa/testing";
+import type { NiwaApi, TestClock } from "@niwa-labs/niwa/testing";
 
 import { CORE, HANDS, coreDigest, rinDefinition } from "../src/character.ts";
 import { rinPlugin } from "../src/plugin.ts";

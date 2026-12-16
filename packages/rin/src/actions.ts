@@ -4,8 +4,8 @@
 
 import { z } from "zod";
 
-import { Address, actionRef } from "@niwa-labs/core";
-import { RequestId } from "@niwa-labs/requests/records";
+import { Address, actionRef } from "@niwa-labs/niwa/core";
+import { RequestId } from "@niwa-labs/niwa/requests/records";
 
 const AgentName = z
   .string()

@@ -16,18 +16,18 @@ import {
   grant,
   principalOf,
   record,
-} from "@niwa-labs/core";
-import type { Address, Caller, Description, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
-import { commitments } from "@niwa-labs/commitments";
-import { commitmentMake } from "@niwa-labs/commitments/records";
-import { NoteWritten, memoryConsolidate } from "@niwa-labs/memory/records";
-import { requests } from "@niwa-labs/requests";
-import { RunFinished, RunRequested, RunStarted } from "@niwa-labs/workflow/records";
-import { connect, connectAsOwner, createNiwa, eventually, messages, tempHome, testClock, timers } from "@niwa-labs/testing";
-import type { NiwaApi, TestClock } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/core";
+import type { Address, Caller, Description, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/niwa/agent/records";
+import { commitments } from "@niwa-labs/niwa-commitments";
+import { commitmentMake } from "@niwa-labs/niwa-commitments/records";
+import { NoteWritten, memoryConsolidate } from "@niwa-labs/niwa-memory/records";
+import { requests } from "@niwa-labs/niwa/requests";
+import { RunFinished, RunRequested, RunStarted } from "@niwa-labs/niwa/workflow/records";
+import { connect, connectAsOwner, createNiwa, eventually, messages, tempHome, testClock, timers } from "@niwa-labs/niwa/testing";
+import type { NiwaApi, TestClock } from "@niwa-labs/niwa/testing";
 
 import { rinCaseTrack } from "../src/case-records.ts";
 import { rinOccasions } from "../src/db.ts";
@@ -971,16 +971,16 @@ test("Section 12.1 migration & isolation invariants: zero DDL changes to rin_* t
     "rin_self_edits",
   ]);
 
-  // Zero compile-time dependency or import of `@niwa-labs/continuity` anywhere in `packages/rin`.
+  // Zero compile-time dependency or import of `@niwa-labs/niwa-continuity` anywhere in `packages/rin`.
   const pkgRoot = resolve(import.meta.dir, "..");
   const manifestText = await readFile(join(pkgRoot, "package.json"), "utf8");
-  expect(manifestText).not.toContain("@niwa-labs/continuity");
+  expect(manifestText).not.toContain("@niwa-labs/niwa-continuity");
 
   for await (const rel of new Bun.Glob("src/**/*.{ts,tsx}").scan({ cwd: pkgRoot })) {
     const source = await readFile(join(pkgRoot, rel), "utf8");
     const importMatches = [...source.matchAll(/\b(?:import|export)\b[^"'`]*["'`]([^"'`]+)["'`]/g)];
     for (const match of importMatches) {
-      expect(match[1]!.startsWith("@niwa-labs/continuity")).toBe(false);
+      expect(match[1]!.startsWith("@niwa-labs/niwa-continuity")).toBe(false);
     }
     expect(source).not.toMatch(/from\s+["']@niwa-labs\/continuity/);
     expect(source).not.toMatch(/import\(\s*["']@niwa-labs\/continuity/);

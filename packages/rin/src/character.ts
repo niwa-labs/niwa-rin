@@ -12,7 +12,7 @@
 
 import { createHash } from "node:crypto";
 
-import type { AgentOffer } from "@niwa-labs/plugin";
+import type { AgentOffer } from "@niwa-labs/niwa/plugin";
 
 import type { CharterMode, SelfEditMode } from "./records.ts";
 

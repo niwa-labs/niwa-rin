@@ -13,13 +13,13 @@
  */
 
 import { personalInitiative } from "./initiative.ts";
-import { commitments } from "@niwa-labs/commitments";
-import { delegate } from "@niwa-labs/delegate";
-import type { DelegateOptions } from "@niwa-labs/delegate";
-import { memory } from "@niwa-labs/memory";
-import type { MemoryLimits } from "@niwa-labs/memory";
-import { memoryContext } from "@niwa-labs/memory/records";
-import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
+import { commitments } from "@niwa-labs/niwa-commitments";
+import { delegate } from "@niwa-labs/niwa-delegate";
+import type { DelegateOptions } from "@niwa-labs/niwa-delegate";
+import { memory } from "@niwa-labs/niwa-memory";
+import type { MemoryLimits } from "@niwa-labs/niwa-memory";
+import { memoryContext } from "@niwa-labs/niwa-memory/records";
+import type { CallerBinding, Plugin } from "@niwa-labs/niwa/plugin";
 
 import { RIN_AGENT } from "./character.ts";
 import { rinPlugin } from "./plugin.ts";
@@ -41,11 +41,11 @@ export const RIN_NEEDS = {
   /** The binding by which her sessions speak as `agent:rin`: the one the messages module is given. */
   addressing: "the caller binding of the sessions and agents modules",
   /** The timers: the end of the owner's quiet hours, and the deadlines of promises. */
-  timer: "@niwa-labs/timer",
+  timer: "@niwa-labs/niwa/timer",
   /** The workflow module: the digests of attached sessions, and the runs she starts. */
-  workflow: "@niwa-labs/workflow",
+  workflow: "@niwa-labs/niwa/workflow",
   /** Message delivery: the owner's messages to her, and an action that tells him something now. */
-  delivery: "@niwa-labs/messages",
+  delivery: "@niwa-labs/niwa/messages",
   telegram: "telegram.send",
 } as const;
 

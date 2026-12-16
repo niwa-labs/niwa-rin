@@ -3,16 +3,16 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { agents } from "@niwa-labs/agent";
-import { agentAttach, agentBriefing, agentGet, agentTell } from "@niwa-labs/agent/records";
-import { actionName, agent, grant, principalOf } from "@niwa-labs/core";
-import type { Address, Caller } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { memory } from "@niwa-labs/memory";
-import { requests } from "@niwa-labs/requests";
-import { FAKE_HARNESS, connect, connectAsOwner, createNiwa, eventually, fakeHarness, messages, sessions, tasks, tempHome, timers, workflow } from "@niwa-labs/testing";
-import { RunFinished, RunStarted } from "@niwa-labs/workflow/records";
+import { agents } from "@niwa-labs/niwa/agent";
+import { agentAttach, agentBriefing, agentGet, agentTell } from "@niwa-labs/niwa/agent/records";
+import { actionName, agent, grant, principalOf } from "@niwa-labs/niwa/core";
+import type { Address, Caller } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { memory } from "@niwa-labs/niwa-memory";
+import { requests } from "@niwa-labs/niwa/requests";
+import { FAKE_HARNESS, connect, connectAsOwner, createNiwa, eventually, fakeHarness, messages, sessions, tasks, tempHome, timers, workflow } from "@niwa-labs/niwa/testing";
+import { RunFinished, RunStarted } from "@niwa-labs/niwa/workflow/records";
 
 import { RIN_AGENT, addressingOf, rin, rinAttend, rinAttention, rinConversation, rinNotice, rinPlugin } from "../src/index.ts";
 

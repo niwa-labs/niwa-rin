@@ -2,11 +2,11 @@
  * Pure browser-safe Zod v4 strict schemas and typed action references for `rin.now` / `rin.overview`
  * and Rin's optional Continuity consumer adapter.
  *
- * Zero compile-time dependency on `@niwa-labs/continuity`: Rin defines only the public wire contract
+ * Zero compile-time dependency on `@niwa-labs/niwa-continuity`: Rin defines only the public wire contract
  * shapes it reads and validates at runtime.
  */
 
-import { NotSent, actionRef } from "@niwa-labs/core";
+import { NotSent, actionRef } from "@niwa-labs/niwa/core";
 import { z } from "zod";
 
 const O = z.strictObject;

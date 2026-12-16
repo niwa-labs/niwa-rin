@@ -1,14 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import { z } from "zod";
 
-import { NotSent, action, actionRef, grant, principalOf } from "@niwa-labs/core";
-import type { Address, Caller } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import { AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
-import { NoteWritten, memoryConsolidate } from "@niwa-labs/memory/records";
-import { requests } from "@niwa-labs/requests";
-import { RunFinished, RunRequested, RunStarted } from "@niwa-labs/workflow/records";
-import { connect, connectAsOwner, createNiwa, eventually, messages, tempHome, testClock, timers } from "@niwa-labs/testing";
+import { NotSent, action, actionRef, grant, principalOf } from "@niwa-labs/niwa/core";
+import type { Address, Caller } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/niwa/agent/records";
+import { NoteWritten, memoryConsolidate } from "@niwa-labs/niwa-memory/records";
+import { requests } from "@niwa-labs/niwa/requests";
+import { RunFinished, RunRequested, RunStarted } from "@niwa-labs/niwa/workflow/records";
+import { connect, connectAsOwner, createNiwa, eventually, messages, tempHome, testClock, timers } from "@niwa-labs/niwa/testing";
 
 import { rinCaseClose, rinCaseList, rinCaseTrack } from "../src/case-records.ts";
 import {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0 — 2026-12-16
+
+- Rename the package to `@niwa-labs/niwa-rin`, migrate imports to
+  `@niwa-labs/niwa/*` and `@niwa-labs/niwa-*` plugins with peer dependencies on
+  `@niwa-labs/niwa` and `drizzle-orm`, and add GitHub Actions OIDC release
+  verification and publishing.
+- Add personal initiative integration and authenticated external duty transport
+  on top of `@niwa-labs/niwa-initiative`.
+
 ## 0.5.0 — 2026-12-14
 
 - Migrate `@niwa-labs/rin` off legacy `src/cockpit/` to surface slices

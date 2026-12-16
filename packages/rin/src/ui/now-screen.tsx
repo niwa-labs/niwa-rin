@@ -12,8 +12,8 @@ import {
   useNiwa,
   type NiwaClient,
   type ScreenComponentProps,
-} from "@niwa-labs/ui";
-import { Alert, Badge, Button, Card, Disclosure, EmptyState, Input, PageHeading, Spinner } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Alert, Badge, Button, Card, Disclosure, EmptyState, Input, PageHeading, Spinner } from "@niwa-labs/niwa/ui-kit";
 
 import type { ContinuityBoard, ContinuityRun, ContinuitySignal, ContinuityWs, Now } from "../now-contracts.ts";
 import { Quiet, RawDisclosure, RinScreenNav, SectionCard } from "./components.tsx";

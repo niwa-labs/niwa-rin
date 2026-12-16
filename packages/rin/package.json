@@ -1,43 +1,60 @@
 {
-  "name": "@niwa-labs/rin",
-  "version": "0.5.0",
+  "name": "@niwa-labs/niwa-rin",
+  "version": "0.6.0",
+  "description": "Personal assistant agent composition and attention loop for Niwa",
   "license": "MIT",
   "type": "module",
+  "homepage": "https://niwa.sh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/niwa-labs/niwa-rin.git",
+    "directory": "packages/rin"
+  },
+  "bugs": {
+    "url": "https://github.com/niwa-labs/niwa-rin/issues"
+  },
+  "engines": {
+    "bun": ">=1.3.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./surface": "./src/surface.ts",
     "./ui": "./src/ui/index.tsx"
   },
   "dependencies": {
-    "@niwa-labs/agent": "*",
-    "@niwa-labs/commitments": "*",
-    "@niwa-labs/initiative": "*",
-    "@niwa-labs/core": "*",
-    "@niwa-labs/delegate": "*",
-    "@niwa-labs/history": "*",
-    "@niwa-labs/memory": "*",
-    "@niwa-labs/messages": "*",
-    "@niwa-labs/plugin": "*",
-    "@niwa-labs/requests": "*",
-    "@niwa-labs/script": "*",
-    "@niwa-labs/surface": "*",
-    "@niwa-labs/timer": "*",
-    "@niwa-labs/ui": "*",
-    "@niwa-labs/ui-kit": "*",
-    "@niwa-labs/workflow": "*",
-    "drizzle-orm": "^0.45.4",
+    "@niwa-labs/niwa-commitments": "^0.6.0",
+    "@niwa-labs/niwa-delegate": "^0.6.0",
+    "@niwa-labs/niwa-initiative": "^0.6.0",
+    "@niwa-labs/niwa-memory": "^0.6.0",
     "zod": "^4.6.7"
   },
-  "devDependencies": {
-    "@niwa-labs/testing": "*",
-    "@tanstack/react-query": "^5.108.2",
-    "@types/react": "^19.3.0",
-    "@types/react-dom": "^19.3.0",
+  "peerDependencies": {
+    "@niwa-labs/niwa": "^0.10.0",
+    "drizzle-orm": "^0.45.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
-  "peerDependencies": {
-    "@tanstack/react-query": "^5.108.2",
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@niwa-labs/niwa": "^0.10.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "drizzle-orm": "^0.45.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   }

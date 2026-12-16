@@ -1,10 +1,10 @@
-import { AgentTurnReplied } from "@niwa-labs/agent/records";
-import type { TurnAuthor } from "@niwa-labs/agent/records";
-import { ValidationError, action, actionRef, decodeCursor, encodeCursor, hashCursorFilter } from "@niwa-labs/core";
-import type { Caller, HandlerContext, JournalReader, StoredRecord } from "@niwa-labs/core";
-import type { ActionDbTransaction, DrizzleDb, PluginApi } from "@niwa-labs/plugin";
-import { RequestAnswered } from "@niwa-labs/requests/records";
-import { SLEEP_NEEDS, SleepRequested, TimerSlept, timerSleepRequest } from "@niwa-labs/timer";
+import { AgentTurnReplied } from "@niwa-labs/niwa/agent/records";
+import type { TurnAuthor } from "@niwa-labs/niwa/agent/records";
+import { ValidationError, action, actionRef, decodeCursor, encodeCursor, hashCursorFilter } from "@niwa-labs/niwa/core";
+import type { Caller, HandlerContext, JournalReader, StoredRecord } from "@niwa-labs/niwa/core";
+import type { ActionDbTransaction, DrizzleDb, PluginApi } from "@niwa-labs/niwa/plugin";
+import { RequestAnswered } from "@niwa-labs/niwa/requests/records";
+import { SLEEP_NEEDS, SleepRequested, TimerSlept, timerSleepRequest } from "@niwa-labs/niwa/timer";
 import { z } from "zod";
 
 import { CaseClosed, CaseId, CaseTracked, rinCaseClose, rinCaseList, rinCaseTrack } from "./case-records.ts";

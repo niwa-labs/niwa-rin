@@ -1,8 +1,8 @@
-import { initiative, type InitiativeOptions, type Duty } from "@niwa-labs/initiative";
-import type { CallerBinding } from "@niwa-labs/plugin";
+import { initiative, type InitiativeOptions, type Duty } from "@niwa-labs/niwa-initiative";
+import type { CallerBinding } from "@niwa-labs/niwa/plugin";
 import { callAstra, type AstraCall } from "./astra-mcp.ts";
 import { CaseTracked, CaseClosed } from "./case-records.ts";
-import { CommitmentMade } from "@niwa-labs/commitments/records";
+import { CommitmentMade } from "@niwa-labs/niwa-commitments/records";
 import { RIN_AGENT } from "./character.ts";
 
 export interface PersonalInitiative extends Pick<

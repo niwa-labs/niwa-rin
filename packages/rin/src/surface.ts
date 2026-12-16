@@ -1,7 +1,7 @@
 /**
- * Rin domain sources, glance slices, and trusted UI module manifest for `@niwa-labs/surface`.
+ * Rin domain sources, glance slices, and trusted UI module manifest for `@niwa-labs/niwa/surface`.
  *
- * Pure server-side TypeScript: imports ONLY `@niwa-labs/surface/contract` (never React or `@niwa-labs/ui`).
+ * Pure server-side TypeScript: imports ONLY `@niwa-labs/niwa/surface/contract` (never React or `@niwa-labs/niwa/ui`).
  */
 
 import { fileURLToPath } from "node:url";
@@ -9,11 +9,11 @@ import { fileURLToPath } from "node:url";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 
-import { AgentTurnReplied } from "@niwa-labs/agent/records";
-import type { TurnAuthor } from "@niwa-labs/agent/records";
-import type { JournalReader } from "@niwa-labs/core";
-import type { DrizzleDb } from "@niwa-labs/plugin";
-import { RequestAnswered } from "@niwa-labs/requests/records";
+import { AgentTurnReplied } from "@niwa-labs/niwa/agent/records";
+import type { TurnAuthor } from "@niwa-labs/niwa/agent/records";
+import type { JournalReader } from "@niwa-labs/niwa/core";
+import type { DrizzleDb } from "@niwa-labs/niwa/plugin";
+import { RequestAnswered } from "@niwa-labs/niwa/requests/records";
 import {
   defineSlice,
   defineSource,
@@ -32,7 +32,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import { DEFAULT_CEILING, DEFAULT_QUIET, inQuietHours, minutesOf, quietEnds } from "./attention.ts";
 import type { Ceiling, QuietHours } from "./attention.ts";

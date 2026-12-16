@@ -1,6 +1,6 @@
-import { TurnAuthor } from "@niwa-labs/agent/records";
-import { record } from "@niwa-labs/core";
-import type { RecordGuard } from "@niwa-labs/core";
+import { TurnAuthor } from "@niwa-labs/niwa/agent/records";
+import { record } from "@niwa-labs/niwa/core";
+import type { RecordGuard } from "@niwa-labs/niwa/core";
 import { z } from "zod";
 
 import { CaseId, CaseKey, CaseReason, CaseSignal, CaseTrack, rinCaseClose, rinCaseList, rinCaseTrack } from "./actions.ts";

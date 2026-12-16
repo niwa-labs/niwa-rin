@@ -4,8 +4,8 @@
  */
 
 import { useState, type FormEvent } from "react";
-import { target, useAction, useNavigation, type ScreenComponentProps } from "@niwa-labs/ui";
-import { Alert, Badge, Button, CopyValue, Input, PageHeading, Textarea } from "@niwa-labs/ui-kit";
+import { target, useAction, useNavigation, type ScreenComponentProps } from "@niwa-labs/niwa/ui";
+import { Alert, Badge, Button, CopyValue, Input, PageHeading, Textarea } from "@niwa-labs/niwa/ui-kit";
 
 import type { CaseView } from "../actions.ts";
 import { Pager, Quiet, RinScreenNav, SectionCard } from "./components.tsx";

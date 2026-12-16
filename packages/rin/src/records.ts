@@ -7,8 +7,8 @@
 
 import { z } from "zod";
 
-import { Address, actionRef, record } from "@niwa-labs/core";
-import { PromptSectionInput, PromptSectionOutput, TurnAuthor, TurnId } from "@niwa-labs/agent/records";
+import { Address, actionRef, record } from "@niwa-labs/niwa/core";
+import { PromptSectionInput, PromptSectionOutput, TurnAuthor, TurnId } from "@niwa-labs/niwa/agent/records";
 
 import {
   AttentionCounts,

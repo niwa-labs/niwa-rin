@@ -1,10 +1,10 @@
 /**
- * Shared presentation chrome for Rin's trusted Studio screens built on `@niwa-labs/ui` + `@niwa-labs/ui-kit`.
+ * Shared presentation chrome for Rin's trusted Studio screens built on `@niwa-labs/niwa/ui` + `@niwa-labs/niwa/ui-kit`.
  */
 
 import type { ReactNode } from "react";
-import { target, useNavigation, type ScreenLayout } from "@niwa-labs/ui";
-import { Button, Card, Disclosure } from "@niwa-labs/ui-kit";
+import { target, useNavigation, type ScreenLayout } from "@niwa-labs/niwa/ui";
+import { Button, Card, Disclosure } from "@niwa-labs/niwa/ui-kit";
 
 import { rawText, technical } from "./view.ts";
 

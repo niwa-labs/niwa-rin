@@ -1,18 +1,18 @@
 import { rin, addressingOf, rinCaseList, rinNow } from "../src/index.ts";
-import { initiativeDecide, initiativeView } from "@niwa-labs/initiative/records";
-import { commitmentMake } from "@niwa-labs/commitments/records";
+import { initiativeDecide, initiativeView } from "@niwa-labs/niwa-initiative/records";
+import { commitmentMake } from "@niwa-labs/niwa-commitments/records";
 import { rinCaseTrack, rinCaseClose } from "../src/index.ts";
 import { CaseClosed } from "../src/case-records.ts";
 import { test, expect } from "bun:test";
-import { agents } from "@niwa-labs/agent";
-import { requests } from "@niwa-labs/requests";
+import { agents } from "@niwa-labs/niwa/agent";
+import { requests } from "@niwa-labs/niwa/requests";
 import {
   initiativeDelegate,
   initiativeSubmit,
   initiativeGet,
   initiativeCheck,
   initiativeRefresh,
-} from "@niwa-labs/initiative/records";
+} from "@niwa-labs/niwa-initiative/records";
 import {
   createNiwa,
   tempHome,
@@ -26,7 +26,7 @@ import {
   workflow,
   tasks,
   testClock,
-} from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/testing";
 
 test("the owner delegates once, checks a lost response by key and ends the same Rin occasion", async () => {
   const home = await tempHome(),

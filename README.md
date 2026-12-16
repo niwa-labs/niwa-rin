@@ -18,25 +18,26 @@ workflows. The plugin declares the `niwa-rin` agent skill so running
 `niwa skill install` installs matching guidance automatically when Rin is
 enabled.
 
-Version 0.5.0 is the current release. The [changelog](CHANGELOG.md) lists every
+Version 0.6.0 is the current release. The [changelog](CHANGELOG.md) lists every
 version from the first.
 
-## Add Rin to a source host
+## Install from npm
 
-Use the [Niwa source setup](https://github.com/niwa-labs/niwa#run-it-from-source)
-and the sibling checkouts below. In the workspace's `host.ts`, import
-`addressingOf` and `rin` from
-`./rin/packages/rin/src/index.ts`. Bind a signed-in harness that supports
-Niwa-only tools and map the `assistant` role to its installation ID. For
-example, register `piKind.bind({ id: "pi-local" })` in the host's harness
-registry and add `agents: { roles: { assistant: "pi-local" } }` to
-`defaultComposition`. The Codex adapter does not support this tool mode.
+```sh
+bun add @niwa-labs/niwa @niwa-labs/niwa-rin
+```
+
+In your `host.ts`, import `addressingOf` and `rin` from `@niwa-labs/niwa-rin`.
+Bind a signed-in harness that supports Niwa-only tools and map the `assistant`
+role to its installation ID. For example, register `piKind.bind({ id: "pi-local" })`
+in the host's harness registry and add `agents: { roles: { assistant: "pi-local" } }`
+to `defaultComposition`. The Codex adapter does not support this tool mode.
 
 Collect the standard composition into `base` and export the combined
 composition.
 
 ```ts
-import { addressingOf, rin } from "./rin/packages/rin/src/index.ts";
+import { addressingOf, rin } from "@niwa-labs/niwa-rin";
 
 export default [
   ...base,
@@ -53,22 +54,22 @@ and manage Rin's charter and module installation.
 
 ## Develop from source
 
-Install Bun and run these commands from a common parent directory. Keep the
-checkout names below so the workspace can resolve packages from `../niwa` and
-`../plugins`.
+Install Bun and run these commands. To develop against sibling `../niwa` and
+`../plugins` checkouts before publishing, run `bun run dev:link` (and
+`bun run dev:unlink` before committing).
 
 ```sh
-git clone https://github.com/niwa-labs/niwa.git niwa
-git clone https://github.com/niwa-labs/niwa-plugins.git plugins
 git clone https://github.com/niwa-labs/niwa-rin.git rin
-(cd niwa && bun install)
-(cd plugins && bun install)
 cd rin
 bun install
 bun run typecheck
 bun test
 bun run check:boundaries
 ```
+
+## Releases
+
+Tagging `v<version>` on `main` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which validates boundaries, types, tests, secret scanning, clean-room installation, publishes `@niwa-labs/niwa-rin` via GitHub Actions OIDC trusted publishing, and creates the GitHub Release from `CHANGELOG.md`.
 
 ## License
 

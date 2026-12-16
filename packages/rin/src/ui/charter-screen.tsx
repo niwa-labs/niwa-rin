@@ -4,7 +4,7 @@
  */
 
 import { useState, type FormEvent } from "react";
-import { useAction, type ScreenComponentProps } from "@niwa-labs/ui";
+import { useAction, type ScreenComponentProps } from "@niwa-labs/niwa/ui";
 import {
   Alert,
   Badge,
@@ -19,7 +19,7 @@ import {
   TabsList,
   TabsTrigger,
   Textarea,
-} from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui-kit";
 
 import type {
   CharterStatusCounts,

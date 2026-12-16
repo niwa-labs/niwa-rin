@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import { AgentDefinition } from "@niwa-labs/agent/records";
+import { AgentDefinition } from "@niwa-labs/niwa/agent/records";
 
 import { CONTINUITY_READ_HANDS, CORE, HANDS, RIN_AGENT, coreDigest, rinDefinition } from "../src/character.ts";
 

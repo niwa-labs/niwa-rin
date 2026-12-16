@@ -1,4 +1,4 @@
-import type { RecordGuard } from "@niwa-labs/core";
+import type { RecordGuard } from "@niwa-labs/niwa/core";
 
 export interface OccasionAdmission {
   readonly open: string | null;

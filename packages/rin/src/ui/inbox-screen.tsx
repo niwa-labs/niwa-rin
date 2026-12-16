@@ -3,7 +3,7 @@
  */
 
 import { useEffect, useState } from "react";
-import { useAction, type ScreenComponentProps } from "@niwa-labs/ui";
+import { useAction, type ScreenComponentProps } from "@niwa-labs/niwa/ui";
 import {
   Alert,
   Badge,
@@ -20,7 +20,7 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
-} from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui-kit";
 
 import type { ConversationMessage } from "../actions.ts";
 import { Pager, Quiet, RinScreenNav, SectionCard } from "./components.tsx";

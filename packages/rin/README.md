@@ -1,4 +1,4 @@
-# @niwa-labs/rin
+# @niwa-labs/niwa-rin
 
 Rin, an agent living inside niwa between the owner's main assistant and a
 companion. Her centre is character and judgement: what matters to the owner,
@@ -8,13 +8,13 @@ cockpit page.
 
 ## Composing her
 
-Rin is the agent `agent:rin` of `@niwa-labs/agent`. `rin()` returns the
+Rin is the agent `agent:rin` of `@niwa-labs/niwa/agent`. `rin()` returns the
 plugins a host installs after the agents module: a memory, commitments,
 delegate answering for `agent:rin`, and Rin herself.
 
 ```ts
 import { defaultComposition, telegram } from "@niwa-labs/niwa";
-import { RIN_AGENT, addressingOf, rin } from "@niwa-labs/rin";
+import { RIN_AGENT, addressingOf, rin } from "@niwa-labs/niwa-rin";
 
 const surface = telegram({ token, owner, speaksFor: "owner", agent: RIN_AGENT });
 const base = defaultComposition({
@@ -177,7 +177,7 @@ The journal keeps each proposal, claim and outcome. The owner can uninstall a cu
 
 ## Cockpit
 
-`@niwa-labs/rin/cockpit` is her page at `/rin`: the conversation with her (his
+`@niwa-labs/niwa-rin/cockpit` is her page at `/rin`: the conversation with her (his
 messages with where each stands, and what she wrote to him), writing to her, what she holds
 and told, her charter, her promises, the top of her memory and the agents she
 leads. The owner can see and close open cases on the page. A home tile shows
@@ -209,7 +209,7 @@ For optional corporate delegation use the stateless Astra MCP endpoint
 and the owner's token from trusted host configuration.
 
 ```ts
-import { astraHttp, personalInitiative } from "@niwa-labs/rin";
+import { astraHttp, personalInitiative } from "@niwa-labs/niwa-rin";
 
 const plugin = personalInitiative(bind, {
   owner,
@@ -238,7 +238,7 @@ Run bun test packages/rin/test/initiative.test.ts packages/rin/test/astra-mcp.te
 to exercise the isolated host and fixture transport.
 
 An optional initiative.observer accepts the shared Observer contract. Use
-sessionObserver from @niwa-labs/initiative with a restricted Niwa client
+sessionObserver from @niwa-labs/niwa-initiative with a restricted Niwa client
 and isolated native structured-output harness as described in its README.
 Rin further restricts every source to the configured owner and checks the
 caseReview switch again. The built-in mapper passes opaque identifiers

@@ -2,7 +2,7 @@
  * Optional Continuity consumer adapter and `rin.now` / `rin.overview` handler for Rin.
  *
  * Hard invariants (Specification Section 0 / Amendment 1.1):
- * - ZERO compile-time dependency on `@niwa-labs/continuity`.
+ * - ZERO compile-time dependency on `@niwa-labs/niwa-continuity`.
  * - ZERO DDL / Drizzle schema migrations in Rin (uses only existing `rin_*` tables).
  * - Preserves 100% of existing Rin behavior when Continuity is absent, disabled, or failing.
  * - Never escalates caller privileges and never triggers unsolicited turns or pushes by default.
@@ -16,17 +16,17 @@ import {
   actionName,
   record,
   sliceFieldUtf8,
-} from "@niwa-labs/core";
-import type { ActionContext, ActionName, ActionStep, Caller, HandlerContext, JournalReader, RecordType, StoredRecord } from "@niwa-labs/core";
-import type { DrizzleDb, PluginApi } from "@niwa-labs/plugin";
+} from "@niwa-labs/niwa/core";
+import type { ActionContext, ActionName, ActionStep, Caller, HandlerContext, JournalReader, RecordType, StoredRecord } from "@niwa-labs/niwa/core";
+import type { DrizzleDb, PluginApi } from "@niwa-labs/niwa/plugin";
 import {
   CommitmentCancelled,
   CommitmentDelivered,
   CommitmentKept,
   CommitmentMissed,
   commitmentList,
-} from "@niwa-labs/commitments/records";
-import type { TurnAuthor } from "@niwa-labs/agent/records";
+} from "@niwa-labs/niwa-commitments/records";
+import type { TurnAuthor } from "@niwa-labs/niwa/agent/records";
 import { z } from "zod";
 
 import { inQuietHours } from "./attention.ts";

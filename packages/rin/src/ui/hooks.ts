@@ -1,9 +1,9 @@
 /**
- * Shared browser hooks for Rin's trusted UI screens built strictly on `@niwa-labs/ui`.
+ * Shared browser hooks for Rin's trusted UI screens built strictly on `@niwa-labs/niwa/ui`.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useLive, useNiwa, type NiwaClient, type ViewerSummary } from "@niwa-labs/ui";
+import { useLive, useNiwa, type NiwaClient, type ViewerSummary } from "@niwa-labs/niwa/ui";
 
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;

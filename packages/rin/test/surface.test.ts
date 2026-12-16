@@ -20,14 +20,14 @@ import {
   type StoredRecord,
   type StreamId,
   type Timestamp,
-} from "@niwa-labs/core";
-import { agents } from "@niwa-labs/agent";
-import { memory } from "@niwa-labs/memory";
-import { plugin } from "@niwa-labs/plugin";
-import type { DrizzleDb } from "@niwa-labs/plugin";
-import { requests } from "@niwa-labs/requests";
-import { RequestId, requestOpen } from "@niwa-labs/requests/records";
-import { surfaces } from "@niwa-labs/surface";
+} from "@niwa-labs/niwa/core";
+import { agents } from "@niwa-labs/niwa/agent";
+import { memory } from "@niwa-labs/niwa-memory";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { DrizzleDb } from "@niwa-labs/niwa/plugin";
+import { requests } from "@niwa-labs/niwa/requests";
+import { RequestId, requestOpen } from "@niwa-labs/niwa/requests/records";
+import { surfaces } from "@niwa-labs/niwa/surface";
 import {
   GLANCE_SLICE,
   ItemSchema,
@@ -48,7 +48,7 @@ import {
   type SliceContext,
   type SliceSpec,
   type Source,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 import {
   connect,
   connectAsOwner,
@@ -59,8 +59,8 @@ import {
   tempHome,
   testClock,
   timers,
-} from "@niwa-labs/testing";
-import { RunFinished, RunStarted } from "@niwa-labs/workflow/records";
+} from "@niwa-labs/niwa/testing";
+import { RunFinished, RunStarted } from "@niwa-labs/niwa/workflow/records";
 
 import {
   RIN_MIGRATIONS,
@@ -757,7 +757,7 @@ test("UI_MODULE manifest is valid, matches src/ui/index.tsx, and src/surface.ts 
   expect(surfaceSource).not.toMatch(/from\s+["']react(?:["'/])/);
   expect(surfaceSource).not.toMatch(/from\s+["']@niwa-labs\/ui(?:-kit)?["'/]/);
   expect(surfaceSource).not.toMatch(/from\s+["']\.\/ui\//);
-  expect(surfaceSource).toContain('from "@niwa-labs/surface/contract"');
+  expect(surfaceSource).toContain('from "@niwa-labs/niwa/surface/contract"');
 
   // Verify UI_MODULE offer key targets surface plugin optionally.
   expect(UI_MODULE.reader).toBe("surface");
@@ -878,7 +878,7 @@ test("src/ui/index.tsx bundles cleanly for the browser without Node builtins", a
     entrypoints: [entry],
     target: "browser",
     format: "esm",
-    external: ["react", "react-dom", "react/jsx-runtime", "@niwa-labs/ui", "@niwa-labs/ui-kit"],
+    external: ["react", "react-dom", "react/jsx-runtime", "@niwa-labs/niwa/ui", "@niwa-labs/niwa/ui-kit"],
   });
   expect(built.success).toBe(true);
   const code = await built.outputs[0]!.text();

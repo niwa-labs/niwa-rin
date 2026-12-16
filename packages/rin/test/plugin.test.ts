@@ -6,18 +6,18 @@ import { Database } from "bun:sqlite";
 import { cp } from "node:fs/promises";
 import { z } from "zod";
 
-import { CORE_TYPES, JOURNAL_FILE, NotSent, OptionIdSchema, action, actionRef, grant, principalOf } from "@niwa-labs/core";
-import type { Address, Caller, StoredRecord } from "@niwa-labs/core";
-import { AGENT, plugin, pluginName } from "@niwa-labs/plugin";
-import type { AgentOffer, Plugin } from "@niwa-labs/plugin";
-import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
-import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/memory/records";
-import { messageSendRef } from "@niwa-labs/messages/records";
-import { ResolverRegistry, requests } from "@niwa-labs/requests";
-import { RequestCreated, requestAnswer, requestAsk, requestCancel, requestOpen } from "@niwa-labs/requests/records";
-import { RunFinished, RunRequested, RunStarted, workflowStart } from "@niwa-labs/workflow/records";
-import { connect, connectAsOwner, createNiwa, eventually, messages, tempHome, testClock, timers, workflow } from "@niwa-labs/testing";
-import type { NiwaApi, TestClock } from "@niwa-labs/testing";
+import { CORE_TYPES, JOURNAL_FILE, NotSent, OptionIdSchema, action, actionRef, grant, principalOf } from "@niwa-labs/niwa/core";
+import type { Address, Caller, StoredRecord } from "@niwa-labs/niwa/core";
+import { AGENT, plugin, pluginName } from "@niwa-labs/niwa/plugin";
+import type { AgentOffer, Plugin } from "@niwa-labs/niwa/plugin";
+import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AGENT_TYPES, agentNotify, agentReply, agentTell } from "@niwa-labs/niwa/agent/records";
+import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/niwa-memory/records";
+import { messageSendRef } from "@niwa-labs/niwa/messages/records";
+import { ResolverRegistry, requests } from "@niwa-labs/niwa/requests";
+import { RequestCreated, requestAnswer, requestAsk, requestCancel, requestOpen } from "@niwa-labs/niwa/requests/records";
+import { RunFinished, RunRequested, RunStarted, workflowStart } from "@niwa-labs/niwa/workflow/records";
+import { connect, connectAsOwner, createNiwa, eventually, messages, tempHome, testClock, timers, workflow } from "@niwa-labs/niwa/testing";
+import type { NiwaApi, TestClock } from "@niwa-labs/niwa/testing";
 
 import { rinPlugin } from "../src/plugin.ts";
 import type { RinOptions } from "../src/plugin.ts";
@@ -1009,7 +1009,7 @@ async function moduleOf(w: World, name: string, version: string): Promise<string
   const path = `${w.home}/${name.replace("/", "-")}.ts`;
   await Bun.write(
     path,
-    [`import { plugin } from ${JSON.stringify(import.meta.resolve("@niwa-labs/plugin"))};`, `export default plugin(${JSON.stringify(name)}, () => {}, { version: ${JSON.stringify(version)} });`, ""].join("\n"),
+    [`import { plugin } from ${JSON.stringify(import.meta.resolve("@niwa-labs/niwa/plugin"))};`, `export default plugin(${JSON.stringify(name)}, () => {}, { version: ${JSON.stringify(version)} });`, ""].join("\n"),
   );
   return path;
 }

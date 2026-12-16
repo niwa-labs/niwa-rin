@@ -4,8 +4,8 @@
  */
 
 import { useState } from "react";
-import { target, useAction, useNavigation, type ScreenComponentProps } from "@niwa-labs/ui";
-import { Alert, Badge, Button, Card, PageHeading } from "@niwa-labs/ui-kit";
+import { target, useAction, useNavigation, type ScreenComponentProps } from "@niwa-labs/niwa/ui";
+import { Alert, Badge, Button, Card, PageHeading } from "@niwa-labs/niwa/ui-kit";
 
 import type {
   AttentionCounts,

@@ -1,4 +1,4 @@
-import { Attention as InitiativeAttention } from "@niwa-labs/initiative/records";
+import { Attention as InitiativeAttention } from "@niwa-labs/niwa-initiative/records";
 import type { PersonalInitiative } from "./initiative.ts";
 /**
  * The Rin plugin: her definition, her attention, the corrections she learns from and her charter, on a host.
@@ -45,22 +45,22 @@ import {
   record,
   recordId,
   sliceFieldUtf8,
-} from "@niwa-labs/core";
-import type { Address, Caller, HandlerContext, JournalReader, OperationId, Principal, RecordType, StoredRecord } from "@niwa-labs/core";
-import { AGENT, plugin, trigger } from "@niwa-labs/plugin";
-import type { CallerBinding, DrizzleDb, Plugin, PluginApi } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/core";
+import type { Address, Caller, HandlerContext, JournalReader, OperationId, Principal, RecordType, StoredRecord } from "@niwa-labs/niwa/core";
+import { AGENT, plugin, trigger } from "@niwa-labs/niwa/plugin";
+import type { CallerBinding, DrizzleDb, Plugin, PluginApi } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 import { z } from "zod";
-import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentDetached, AgentTurnDelivered, AgentTurnFailed, AgentTurnQueued, AgentTurnReplied, TurnAuthor, agentNotify, agentReply, agentTell } from "@niwa-labs/agent/records";
-import { CommitmentCancelled, CommitmentMade } from "@niwa-labs/commitments/records";
-import { DecisionMade, DecisionRevoked } from "@niwa-labs/delegate/records";
-import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/memory/records";
-import { Message as MessageEnvelope, MessageReceived, MessageSent } from "@niwa-labs/messages/records";
-import type { Message } from "@niwa-labs/messages/records";
-import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, question, requestAsk } from "@niwa-labs/requests/records";
-import { TimerCreated, TimerFired, TimerRemoved, timer } from "@niwa-labs/timer";
-import type { TimerFiredData } from "@niwa-labs/timer";
-import { RunFinished, RunRequested } from "@niwa-labs/workflow/records";
+import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentDetached, AgentTurnDelivered, AgentTurnFailed, AgentTurnQueued, AgentTurnReplied, TurnAuthor, agentNotify, agentReply, agentTell } from "@niwa-labs/niwa/agent/records";
+import { CommitmentCancelled, CommitmentMade } from "@niwa-labs/niwa-commitments/records";
+import { DecisionMade, DecisionRevoked } from "@niwa-labs/niwa-delegate/records";
+import { NoteCorrected, NoteErased, NoteRetracted, NoteWritten, memoryConsolidate } from "@niwa-labs/niwa-memory/records";
+import { Message as MessageEnvelope, MessageReceived, MessageSent } from "@niwa-labs/niwa/messages/records";
+import type { Message } from "@niwa-labs/niwa/messages/records";
+import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, question, requestAsk } from "@niwa-labs/niwa/requests/records";
+import { TimerCreated, TimerFired, TimerRemoved, timer } from "@niwa-labs/niwa/timer";
+import type { TimerFiredData } from "@niwa-labs/niwa/timer";
+import { RunFinished, RunRequested } from "@niwa-labs/niwa/workflow/records";
 
 import {
   DEFAULT_CEILING,
