@@ -18,7 +18,7 @@ workflows. The plugin declares the `niwa-rin` agent skill so running
 `niwa skill install` installs matching guidance automatically when Rin is
 enabled.
 
-Version 0.6.0 is the current release. The [changelog](CHANGELOG.md) lists every
+Version 0.6.1 is the current release. The [changelog](CHANGELOG.md) lists every
 version from the first.
 
 ## Install from npm

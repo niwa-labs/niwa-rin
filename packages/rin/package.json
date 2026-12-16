@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-rin",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Personal assistant agent composition and attention loop for Niwa",
   "license": "MIT",
   "type": "module",
@@ -51,7 +51,7 @@
     }
   },
   "devDependencies": {
-    "@niwa-labs/niwa": "^0.10.0",
+    "@niwa-labs/niwa": "^0.10.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "drizzle-orm": "^0.45.4",

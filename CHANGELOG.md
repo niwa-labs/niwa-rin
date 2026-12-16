@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1 — 2026-12-16
+
+- Update workspace lockfile to `@niwa-labs/niwa` `0.10.2` and verify
+  `@niwa-labs/niwa-rin` against the latest core release.
+
 ## 0.6.0 — 2026-12-16
 
 - Rename the package to `@niwa-labs/niwa-rin`, migrate imports to
