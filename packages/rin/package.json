@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-rin",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Personal assistant agent composition and attention loop for Niwa",
   "license": "MIT",
   "type": "module",
@@ -30,14 +30,14 @@
     "./ui": "./src/ui/index.tsx"
   },
   "dependencies": {
-    "@niwa-labs/niwa-commitments": "^0.6.0",
-    "@niwa-labs/niwa-delegate": "^0.6.0",
-    "@niwa-labs/niwa-initiative": "^0.6.0",
-    "@niwa-labs/niwa-memory": "^0.6.0",
+    "@niwa-labs/niwa-commitments": "^0.7.0",
+    "@niwa-labs/niwa-delegate": "^0.7.0",
+    "@niwa-labs/niwa-initiative": "^0.7.0",
+    "@niwa-labs/niwa-memory": "^0.7.0",
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@niwa-labs/niwa": "^0.10.0",
+    "@niwa-labs/niwa": "^0.10.6",
     "drizzle-orm": "^0.45.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -51,7 +51,7 @@
     }
   },
   "devDependencies": {
-    "@niwa-labs/niwa": "^0.10.2",
+    "@niwa-labs/niwa": "^0.10.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "drizzle-orm": "^0.45.4",

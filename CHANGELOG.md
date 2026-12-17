@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0 — 2026-12-17
+
+- Track authorized `dev/start` development runs in personal initiative,
+  add `fullPersonalInitiative` and owner-confirmed personal app generation
+  consent (`rin.initiative.request`), and update Rin's character prompt.
+- Replace the hardcoded external delegation adapter with the generic
+  host-configured remote MCP duty interface (`remoteDutyHttp`,
+  `callRemoteDuty`, `RemoteDutyTools`, and `PersonalInitiative.remote`).
+- Update dependencies to `@niwa-labs/niwa` `^0.10.6` and `@niwa-labs/niwa-*`
+  `^0.7.0`.
+
 ## 0.6.1 — 2026-12-16
 
 - Update workspace lockfile to `@niwa-labs/niwa` `0.10.2` and verify
