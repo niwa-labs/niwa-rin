@@ -107,3 +107,29 @@ test("her hands include read-only Continuity actions without any mutating or rev
     expect(definition.hands).not.toContain(forbidden);
   }
 });
+
+test("her definition exposes remote delegation hands and prompt only when remote initiative is configured", () => {
+  const withoutRemote = rinDefinition({ harness: "claude", initiative: { owner: "alice" } });
+  expect(withoutRemote.hands).not.toContain("initiative.delegate");
+  expect(withoutRemote.hands).not.toContain("initiative.refresh");
+  expect(withoutRemote.prompt).not.toContain("initiative.delegate");
+
+  const remote = {
+    tools: { submit: "remote_duty_submit", get: "remote_duty_get" },
+    authorized: () => true,
+    call: async () => ({}),
+  };
+  const withRemote = rinDefinition({ harness: "claude", initiative: { owner: "alice", remote } });
+  expect(withRemote.hands).toContain("initiative.delegate");
+  expect(withRemote.hands).toContain("initiative.refresh");
+  expect(withRemote.prompt).toContain(
+    "Use initiative.delegate only for exact owner-authorized assignments. The remote host executes them. Reconcile with initiative.refresh. Never repeat an uncertain delivery or create another case for it.",
+  );
+
+  const dutyDisabled = rinDefinition({
+    harness: "claude",
+    initiative: { owner: "alice", remote, modules: { duty: false } },
+  });
+  expect(dutyDisabled.hands).not.toContain("initiative.delegate");
+  expect(dutyDisabled.hands).not.toContain("initiative.refresh");
+});

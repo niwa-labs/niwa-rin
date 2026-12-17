@@ -210,8 +210,8 @@ export function rinDefinition(options: RinDefinitionOptions): AgentOffer {
     character: (options.core ?? CORE).text,
     prompt: [
       workText({ selfEdit, charterMode }),
-      ...(initiative?.astra ? [
-        "Use initiative.delegate only for exact owner-authorized assignments. Astra alone executes them. Reconcile with initiative.refresh. Never repeat an uncertain delivery or create another case for it.",
+      ...(initiative?.remote ? [
+        "Use initiative.delegate only for exact owner-authorized assignments. The remote host executes them. Reconcile with initiative.refresh. Never repeat an uncertain delivery or create another case for it.",
       ] : []),
       ...(initiative?.development ? [
         "Read initiative.view for the owner's tracked development runs. Check initiative.get for a verified receipt. Keep completed work quiet. On an uncertain result ask what is needed without retrying, opening another case or creating a task.",
@@ -230,7 +230,7 @@ export function rinDefinition(options: RinDefinitionOptions): AgentOffer {
         "rin.initiative.request",
         "initiative.review", "initiative.restore", ...(generation.approve ? ["initiative.approve"] : []),
       ] : []),
-      ...(options.initiative?.astra && options.initiative.modules?.duty !== false ? ["initiative.delegate", "initiative.refresh"] : []),
+      ...(options.initiative?.remote && options.initiative.modules?.duty !== false ? ["initiative.delegate", "initiative.refresh"] : []),
       ...(charterMode === "auto" ? ["rin.charter.learn"] : []),
       ...(selfEdit !== "off" ? ["rin.self.install"] : []),
     ],

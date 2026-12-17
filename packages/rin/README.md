@@ -205,36 +205,41 @@ ID. Case timers and quiet hours stay with Rin. Initiative attention opens and
 ends one occasion, using the normal decision and delivery path. Do not copy
 a remote assignment into a second case.
 
-For optional corporate delegation use the stateless Astra MCP endpoint
+For optional remote delegation use a stateless remote MCP endpoint
 and the owner's token from trusted host configuration.
 
 ```ts
-import { astraHttp, personalInitiative } from "@niwa-labs/niwa-rin";
+import { personalInitiative, remoteDutyHttp } from "@niwa-labs/niwa-rin";
+
+const tools = { submit: "duty_submit", get: "duty_get" } as const;
 
 const plugin = personalInitiative(bind, {
   owner,
-  astra: {
-    call: astraHttp({ url: "https://astra.example.org/astra/mcp", token: readOwnerToken }),
+  remote: {
+    tools,
+    call: remoteDutyHttp({ url: "https://remote.example.org/mcp", token: readOwnerToken, tools }),
     authorized: isExplicitAssignmentForThisOwnerAndEndpoint,
   },
 });
 ```
 
-Supply a token reader returning the raw token per call, and a policy
-checking the exact assignment and destination before every submit or poll.
-Keep both outside model inputs. The adapter sends one JSON-RPC POST,
-rejects redirects, bounds responses to 64 KiB and limits HTTP to 15 seconds.
-Only loopback IPs can use plain HTTP. Hosts with a user-bound MCP client
-can supply their own astra.call(tool,args,signal) instead.
+Supply a token reader returning the raw token per call, explicit remote tool
+names for `submit` and `get`, and a policy checking the exact assignment and
+destination before every submit or poll. Keep all of them outside model inputs.
+The adapter sends one JSON-RPC POST, rejects redirects, bounds responses to
+64 KiB and limits HTTP to 15 seconds. Only loopback IPs can use plain HTTP.
+Hosts with a user-bound MCP client can supply their own
+`remote.call(tool, args, signal)` instead.
 
-initiative.delegate sends only key, subject, expected and optional dueAt.
-Astra executes the work. initiative.refresh and timer polls read the same
-key. The adapter verifies the returned terms and requires proof of completion.
-Unknown results remain visible for reconciliation, including after a restart.
-Neither a repeated delegate nor a timeout sends another submit. Revoking the
-assignment stops further transport calls. No live client is configured here.
+`initiative.delegate` sends only `key`, `subject`, `expected` and optional
+`dueAt`. The remote host executes the work. `initiative.refresh` and timer
+polls read the same key. The adapter verifies the returned terms and requires
+proof of completion. Unknown results remain visible for reconciliation,
+including after a restart. Neither a repeated delegate nor a timeout sends
+another submit. Revoking the assignment stops further transport calls. No live
+client is configured here.
 
-Run bun test packages/rin/test/initiative.test.ts packages/rin/test/astra-mcp.test.ts
+Run `bun test packages/rin/test/initiative.test.ts packages/rin/test/remote-mcp.test.ts`
 to exercise the isolated host and fixture transport.
 
 An optional initiative.observer accepts the shared Observer contract. Use

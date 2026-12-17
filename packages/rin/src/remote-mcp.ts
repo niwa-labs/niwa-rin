@@ -1,4 +1,11 @@
-export type AstraCall = (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+export type RemoteDutyCall = (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+
+export type RemoteDutyTools = {
+  readonly submit: string;
+  readonly get: string;
+};
+
+export type RemoteDutyOp = "submit" | "get";
 
 export type Duty = {
   key: string;
@@ -12,17 +19,16 @@ export type Delivery = Duty & {
   receipt?: string;
 };
 
-type AstraTool = "astra_duty_submit" | "astra_duty_get";
-
 const KEY_PATTERN = /^[A-Za-z0-9._:-]+$/;
+const TOOL_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const STATUSES = new Set(["pending", "waiting", "attention", "done", "cancelled"]);
 
 function invalidField(field: string): never {
-  throw new Error(`astra duty ${field} is invalid`);
+  throw new Error(`remote duty ${field} is invalid`);
 }
 
 function abortError(): Error {
-  const error = new Error("astra call cancelled");
+  const error = new Error("remote duty call cancelled");
   error.name = "AbortError";
   return error;
 }
@@ -33,6 +39,23 @@ function isAbortLike(error: unknown): boolean {
 
 function validKey(value: unknown): value is string {
   return typeof value === "string" && value.length >= 1 && value.length <= 128 && KEY_PATTERN.test(value);
+}
+
+function validToolName(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 128 && TOOL_PATTERN.test(value);
+}
+
+export function validateRemoteDutyTools(tools: RemoteDutyTools): RemoteDutyTools {
+  if (
+    typeof tools !== "object" ||
+    tools === null ||
+    !validToolName(tools.submit) ||
+    !validToolName(tools.get) ||
+    tools.submit === tools.get
+  ) {
+    throw new Error("remote duty tools are invalid");
+  }
+  return { submit: tools.submit, get: tools.get };
 }
 
 function validText(value: unknown, max: number): value is string {
@@ -50,8 +73,8 @@ function validateDuty(duty: Duty): void {
   if (duty.dueAt !== undefined && !validDueAt(duty.dueAt)) invalidField("dueAt");
 }
 
-function outgoingArgs(tool: AstraTool, duty: Duty): Record<string, unknown> {
-  if (tool === "astra_duty_get") return { key: duty.key };
+function outgoingArgs(op: RemoteDutyOp, duty: Duty): Record<string, unknown> {
+  if (op === "get") return { key: duty.key };
   const args: Record<string, unknown> = {
     key: duty.key,
     subject: duty.subject,
@@ -65,32 +88,32 @@ function parseJson(text: string): unknown {
   try {
     return JSON.parse(text);
   } catch {
-    throw new Error("astra response is malformed");
+    throw new Error("remote duty response is malformed");
   }
 }
 
 function extractPayload(result: unknown): unknown {
   if (typeof result === "string") return parseJson(result);
   if (typeof result !== "object" || result === null || Array.isArray(result)) {
-    throw new Error("astra response is malformed");
+    throw new Error("remote duty response is malformed");
   }
 
   const envelope = result as Record<string, unknown>;
-  if (envelope.isError === true) throw new Error("astra tool returned an error");
+  if (envelope.isError === true) throw new Error("remote duty tool returned an error");
 
   if (envelope.structuredContent !== undefined) {
     return envelope.structuredContent;
   }
 
   if ("content" in envelope) {
-    if (!Array.isArray(envelope.content)) throw new Error("astra response is malformed");
+    if (!Array.isArray(envelope.content)) throw new Error("remote duty response is malformed");
     const parts: string[] = [];
     for (const block of envelope.content) {
       if (typeof block !== "object" || block === null) continue;
       const entry = block as Record<string, unknown>;
       if (entry.type === "text" && typeof entry.text === "string") parts.push(entry.text);
     }
-    if (parts.length === 0) throw new Error("astra response is malformed");
+    if (parts.length === 0) throw new Error("remote duty response is malformed");
     return parseJson(parts.join(""));
   }
 
@@ -99,31 +122,31 @@ function extractPayload(result: unknown): unknown {
 
 function validateDelivery(payload: unknown, duty: Duty): Delivery {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
-    throw new Error("astra response is malformed");
+    throw new Error("remote duty response is malformed");
   }
   const record = payload as Record<string, unknown>;
 
   if (typeof record.status !== "string" || !STATUSES.has(record.status)) {
-    throw new Error("astra response is malformed");
+    throw new Error("remote duty response is malformed");
   }
   const status = record.status as Delivery["status"];
 
   if (record.key !== duty.key || record.subject !== duty.subject || record.expected !== duty.expected) {
-    throw new Error("astra response is malformed");
+    throw new Error("remote duty response is malformed");
   }
   if (record.dueAt !== duty.dueAt) {
-    throw new Error("astra response is malformed");
+    throw new Error("remote duty response is malformed");
   }
 
   let receipt: string | undefined;
   if (record.receipt !== undefined) {
     if (typeof record.receipt !== "string" || record.receipt.trim().length === 0 || record.receipt.length > 2000) {
-      throw new Error("astra response is malformed");
+      throw new Error("remote duty response is malformed");
     }
     receipt = record.receipt;
   }
   if (status === "done" && receipt === undefined) {
-    throw new Error("astra response is malformed");
+    throw new Error("remote duty response is malformed");
   }
 
   const delivery: Delivery = {
@@ -137,21 +160,29 @@ function validateDelivery(payload: unknown, duty: Duty): Delivery {
   return delivery;
 }
 
-export async function callAstra(call: AstraCall, tool: AstraTool, duty: Duty, signal?: AbortSignal): Promise<Delivery> {
+export async function callRemoteDuty(
+  call: RemoteDutyCall,
+  tools: RemoteDutyTools,
+  op: RemoteDutyOp,
+  duty: Duty,
+  signal?: AbortSignal,
+): Promise<Delivery> {
   if (signal?.aborted) throw abortError();
-  if (tool !== "astra_duty_submit" && tool !== "astra_duty_get") {
-    throw new Error("astra tool is not supported");
+  if (op !== "submit" && op !== "get") {
+    throw new Error("remote duty operation is not supported");
   }
+  const validatedTools = validateRemoteDutyTools(tools);
   validateDuty(duty);
 
-  const args = outgoingArgs(tool, duty);
+  const tool = op === "get" ? validatedTools.get : validatedTools.submit;
+  const args = outgoingArgs(op, duty);
 
   let result: unknown;
   try {
     result = await call(tool, args, signal);
   } catch (error) {
     if (signal?.aborted || isAbortLike(error)) throw abortError();
-    throw new Error("astra call failed");
+    throw new Error("remote duty call failed");
   }
   if (signal?.aborted) throw abortError();
 
@@ -159,22 +190,36 @@ export async function callAstra(call: AstraCall, tool: AstraTool, duty: Duty, si
   return validateDelivery(payload, duty);
 }
 
-/** One POST per tool on Astra's stateless MCP endpoint. Configuration belongs to the host. */
-export function astraHttp({ url, token }: { url: string; token: () => string | Promise<string> }): AstraCall {
+/** One POST per tool on a stateless remote MCP endpoint. Configuration belongs to the host. */
+export function remoteDutyHttp({
+  url,
+  token,
+  tools,
+}: {
+  url: string;
+  token: () => string | Promise<string>;
+  tools: RemoteDutyTools;
+}): RemoteDutyCall {
+  const allowed = validateRemoteDutyTools(tools);
   let endpoint: URL;
   try {
     endpoint = new URL(url);
   } catch {
-    throw new Error("invalid Astra endpoint");
+    throw new Error("invalid remote MCP endpoint");
   }
   const local = ["127.0.0.1", "[::1]"].includes(endpoint.hostname);
-  if ((endpoint.protocol !== "https:" && !(local && endpoint.protocol === "http:")) ||
-      endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-    throw new Error("invalid Astra endpoint");
+  if (
+    (endpoint.protocol !== "https:" && !(local && endpoint.protocol === "http:")) ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash
+  ) {
+    throw new Error("invalid remote MCP endpoint");
   }
   return async (name, args, signal) => {
     if (signal?.aborted) throw abortError();
-    if (name !== "astra_duty_submit" && name !== "astra_duty_get") throw new Error("unsupported Astra tool");
+    if (name !== allowed.submit && name !== allowed.get) throw new Error("unsupported remote duty tool");
     const id = crypto.randomUUID();
     try {
       const bearer = await token();
@@ -214,7 +259,7 @@ export function astraHttp({ url, token }: { url: string; token: () => string | P
       return rpc.result;
     } catch {
       if (signal?.aborted) throw abortError();
-      throw new Error("Astra MCP request failed");
+      throw new Error("remote MCP request failed");
     }
   };
 }

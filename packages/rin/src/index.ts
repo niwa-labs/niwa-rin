@@ -21,4 +21,4 @@ export { fullPersonalInitiative, personalInitiative } from "./initiative.ts";
 export type { FullPersonalInitiativeOptions, PersonalInitiative } from "./initiative.ts";
 export type { DevelopmentTracking } from "./development.ts";
 export { rinInitiativeRequest } from "./generation-consent.ts";
-export { astraHttp, callAstra, type AstraCall } from "./astra-mcp.ts";
+export { callRemoteDuty, remoteDutyHttp, type RemoteDutyCall, type RemoteDutyTools } from "./remote-mcp.ts";

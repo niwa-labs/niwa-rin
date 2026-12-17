@@ -4,7 +4,9 @@ import {
 } from "@niwa-labs/niwa-initiative";
 import type { JournalReader } from "@niwa-labs/niwa/core";
 import { plugin, type CallerBinding } from "@niwa-labs/niwa/plugin";
-import { callAstra, type AstraCall } from "./astra-mcp.ts";
+import {
+  callRemoteDuty, validateRemoteDutyTools, type RemoteDutyCall, type RemoteDutyTools,
+} from "./remote-mcp.ts";
 import { CaseTracked, CaseClosed } from "./case-records.ts";
 import { CommitmentMade } from "@niwa-labs/niwa-commitments/records";
 import { RIN_AGENT } from "./character.ts";
@@ -25,8 +27,9 @@ export interface PersonalInitiative extends Pick<
   generation?: Omit<GenerationOptions, "audience">;
   /** Exact local allowlist. Only a fixed summary and opaque case IDs enter the projection. */
   caseReview?: { subject: string; enabled: () => boolean };
-  astra?: {
-    call: AstraCall;
+  remote?: {
+    call: RemoteDutyCall;
+    tools: RemoteDutyTools;
     /** Recheck the owner's explicit assignment, including destination and exact terms. */
     authorized: (duty: Duty) => boolean;
     intervalMs?: number;
@@ -71,6 +74,7 @@ export function personalInitiative(bind: CallerBinding, options: PersonalInitiat
   if (options.caseReview && !options.caseReview.subject?.trim()) throw new Error("Case review requires an explicit subject");
   if (options.development && typeof options.development.authorize !== "function")
     throw new TypeError("Personal initiative requires a development authorization policy");
+  if (options.remote) validateRemoteDutyTools(options.remote.tools);
   // The reader belongs to this installation. A reused composition must never share a journal
   // or a cache of trusted runs between hosts, including during handover and replay.
   return plugin("initiative", (api) => {
@@ -79,7 +83,8 @@ export function personalInitiative(bind: CallerBinding, options: PersonalInitiat
 }
 
 function configuredInitiative(bind: CallerBinding, options: PersonalInitiative, journal: () => JournalReader | undefined) {
-  const { astra, owner, sources, caseReview, rules, observer, development, generation, ...policy } = options;
+  const { remote, owner, sources, caseReview, rules, observer, development, generation, ...policy } = options;
+  const remoteTools = remote && validateRemoteDutyTools(remote.tools);
   const scope = { namespace: "rin", user: owner };
   const local: NonNullable<InitiativeOptions["sources"]>[number][] = [];
   const configured = [...(rules ?? [])];
@@ -182,10 +187,10 @@ function configuredInitiative(bind: CallerBinding, options: PersonalInitiative, 
         return scope;
       return undefined;
     },
-    handoff: astra && {
-      intervalMs: astra.intervalMs,
-      authorize: (s, d) => s.namespace === "rin" && s.user === owner && astra.authorized(d),
-      call: (_, op, d, signal) => callAstra(astra.call, op === "get" ? "astra_duty_get" : "astra_duty_submit", d, signal),
+    handoff: remote && {
+      intervalMs: remote.intervalMs,
+      authorize: (s, d) => s.namespace === "rin" && s.user === owner && remote.authorized(d),
+      call: (_, op, d, signal) => callRemoteDuty(remote.call, remoteTools!, op, d, signal),
     },
   });
 }

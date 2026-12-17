@@ -188,8 +188,8 @@ export function installCases(api: PluginApi, dependencies: Cases) {
           }
         }
         if (hasMore || batch.length < batchSize) break;
-        const lastRaw = batch.at(-1)!;
-        after = { due: lastRaw.due, case: lastRaw.case };
+        const lastRow = batch.at(-1)!;
+        after = { due: lastRow.due, case: lastRow.case };
       }
 
       const page = hasMore ? matched.slice(0, limit) : matched;

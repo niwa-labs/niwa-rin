@@ -1,4 +1,4 @@
-import { rin, addressingOf, rinCaseList, rinNow } from "../src/index.ts";
+import { rin, addressingOf, personalInitiative, rinCaseList, rinNow } from "../src/index.ts";
 import { initiativeDecide, initiativeView } from "@niwa-labs/niwa-initiative/records";
 import { commitmentMake } from "@niwa-labs/niwa-commitments/records";
 import { rinCaseTrack, rinCaseClose } from "../src/index.ts";
@@ -52,12 +52,13 @@ test("the owner delegates once, checks a lost response by key and ends the same 
         harness: FAKE_HARNESS,
         initiative: {
           owner: "alice",
-          astra: {
+          remote: {
+            tools: { submit: "remote_duty_submit", get: "remote_duty_get" },
             authorized: (d) => d.subject === duty.subject && d.expected === duty.expected,
             intervalMs: 1000,
             call: async (name, args) => {
               calls.push({ name, args });
-              if (name === "astra_duty_submit") throw new Error("transport lost");
+              if (name === "remote_duty_submit") throw new Error("transport lost");
               return {
                 structuredContent: { ...duty, key: args.key, status, ...(status === "done" ? { receipt: "proof:42" } : {}) },
               };
@@ -98,8 +99,8 @@ test("the owner delegates once, checks a lost response by key and ends the same 
     await eventually(async () => (await w.records("rin.occasion.ended")).length === 1);
     expect(await w.records("initiative.changed")).toHaveLength(0);
     expect(calls).toEqual([
-      { name: "astra_duty_submit", args: duty },
-      { name: "astra_duty_get", args: { key: duty.key } },
+      { name: "remote_duty_submit", args: duty },
+      { name: "remote_duty_get", args: { key: duty.key } },
     ]);
     status = "cancelled";
     const cancelled = { ...duty, key: "release:43" };
@@ -194,3 +195,17 @@ test("opt-in Rin signals correlate privately and reflect into a closure duty onl
     await home.cleanup();
   }
 }, 15000);
+
+test("personalInitiative rejects invalid remote duty tool names up front", () => {
+  const bind = () => undefined;
+  expect(() =>
+    personalInitiative(bind, {
+      owner: "alice",
+      remote: {
+        tools: { submit: "bad/tool", get: "duty_get" },
+        authorized: () => true,
+        call: async () => ({}),
+      },
+    }),
+  ).toThrow("remote duty tools are invalid");
+});

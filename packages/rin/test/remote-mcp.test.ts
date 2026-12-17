@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 
-import { astraHttp, callAstra } from "../src/astra-mcp.ts";
-import type { AstraCall, Delivery, Duty } from "../src/astra-mcp.ts";
+import { callRemoteDuty, remoteDutyHttp } from "../src/remote-mcp.ts";
+import type { Delivery, Duty, RemoteDutyCall, RemoteDutyTools } from "../src/remote-mcp.ts";
+
+const defaultTools: RemoteDutyTools = {
+  submit: "remote_duty_submit",
+  get: "remote_duty_get",
+};
 
 const baseDuty: Duty = {
   key: "duty-1.a:b_c",
@@ -36,11 +41,12 @@ async function errorOf(promise: Promise<unknown>): Promise<Error> {
 
 test("submit sends only whitelisted fields and accepts structuredContent", async () => {
   const duty: Duty = { ...baseDuty, dueAt: 1_700_000_000_000 };
+  const tools: RemoteDutyTools = { submit: "host.duty.submit", get: "host.duty.status" };
   const seen: Array<{ tool: string; args: Record<string, unknown>; signal?: AbortSignal }> = [];
   const signal = new AbortController().signal;
   let calls = 0;
 
-  const delivery = await callAstra(
+  const delivery = await callRemoteDuty(
     async (tool, args, passedSignal) => {
       calls += 1;
       seen.push({ tool, args, ...(passedSignal === undefined ? {} : { signal: passedSignal }) });
@@ -54,13 +60,14 @@ test("submit sends only whitelisted fields and accepts structuredContent", async
         },
       };
     },
-    "astra_duty_submit",
+    tools,
+    "submit",
     duty,
     signal,
   );
 
   expect(calls).toBe(1);
-  expect(seen[0]?.tool).toBe("astra_duty_submit");
+  expect(seen[0]?.tool).toBe("host.duty.submit");
   expect(seen[0]?.args).toEqual({
     key: duty.key,
     subject: duty.subject,
@@ -75,12 +82,13 @@ test("submit strips unknown runtime fields and omits an absent dueAt", async () 
   const duty = { ...baseDuty, secret: "do-not-send", status: "done" } as unknown as Duty;
   let sent: Record<string, unknown> | undefined;
 
-  const delivery = await callAstra(
+  const delivery = await callRemoteDuty(
     async (_tool, args) => {
       sent = args;
       return { structuredContent: accepted(baseDuty) };
     },
-    "astra_duty_submit",
+    defaultTools,
+    "submit",
     duty,
   );
 
@@ -92,13 +100,14 @@ test("get sends only the key", async () => {
   const duty: Duty = { ...baseDuty, dueAt: 42 };
   let sent: Record<string, unknown> | undefined;
 
-  const delivery = await callAstra(
+  const delivery = await callRemoteDuty(
     async (tool, args) => {
-      expect(tool).toBe("astra_duty_get");
+      expect(tool).toBe(defaultTools.get);
       sent = args;
       return { structuredContent: accepted(duty, { status: "attention" }) };
     },
-    "astra_duty_get",
+    defaultTools,
+    "get",
     duty,
   );
 
@@ -108,12 +117,13 @@ test("get sends only the key", async () => {
 
 test("reads a JSON text result from MCP content", async () => {
   const duty: Duty = { ...baseDuty, dueAt: 99 };
-  const delivery = await callAstra(
+  const delivery = await callRemoteDuty(
     async () => ({
       isError: false,
       content: [{ type: "text", text: JSON.stringify(accepted(duty, { status: "done", receipt: "rcpt-1" })) }],
     }),
-    "astra_duty_submit",
+    defaultTools,
+    "submit",
     duty,
   );
 
@@ -121,44 +131,66 @@ test("reads a JSON text result from MCP content", async () => {
 });
 
 test("prefers structuredContent over text content and accepts direct JSON strings", async () => {
-  const fromStructured = await callAstra(
+  const fromStructured = await callRemoteDuty(
     async () => ({
       content: [{ type: "text", text: "not json" }],
       structuredContent: accepted(baseDuty, { status: "pending" }),
     }),
-    "astra_duty_submit",
+    defaultTools,
+    "submit",
     baseDuty,
   );
   expect(fromStructured.status).toBe("pending");
 
-  const direct = await callAstra(
+  const direct = await callRemoteDuty(
     async () => JSON.stringify(accepted(baseDuty, { status: "cancelled" })),
-    "astra_duty_submit",
+    defaultTools,
+    "submit",
     baseDuty,
   );
   expect(direct.status).toBe("cancelled");
 });
 
+test("validates tool identifiers before calling", async () => {
+  let calls = 0;
+  const call: RemoteDutyCall = async () => {
+    calls += 1;
+    return { structuredContent: accepted(baseDuty) };
+  };
+
+  const badNames = ["", "   ", "a".repeat(129), "has space", "bad/slash", "café", "x\ny"];
+  for (const bad of badNames) {
+    const errSubmit = await errorOf(callRemoteDuty(call, { submit: bad, get: "duty_get" }, "submit", baseDuty));
+    expect(errSubmit.message).toBe("remote duty tools are invalid");
+    const errGet = await errorOf(callRemoteDuty(call, { submit: "duty_submit", get: bad }, "get", baseDuty));
+    expect(errGet.message).toBe("remote duty tools are invalid");
+  }
+
+  const sameErr = await errorOf(callRemoteDuty(call, { submit: "duty_same", get: "duty_same" }, "submit", baseDuty));
+  expect(sameErr.message).toBe("remote duty tools are invalid");
+  expect(calls).toBe(0);
+});
+
 test("validates duty fields before calling", async () => {
   let calls = 0;
-  const call: AstraCall = async () => {
+  const call: RemoteDutyCall = async () => {
     calls += 1;
     return { structuredContent: accepted(baseDuty) };
   };
 
   const badKeys = ["", "a".repeat(129), "has space", "bad/slash", "café", "x\ny"];
   for (const key of badKeys) {
-    const error = await errorOf(callAstra(call, "astra_duty_submit", { ...baseDuty, key }));
+    const error = await errorOf(callRemoteDuty(call, defaultTools, "submit", { ...baseDuty, key }));
     expect(error.message).toContain("key");
   }
 
   for (const subject of ["", "   ", "\t\n", "a".repeat(501)]) {
-    const error = await errorOf(callAstra(call, "astra_duty_submit", { ...baseDuty, subject }));
+    const error = await errorOf(callRemoteDuty(call, defaultTools, "submit", { ...baseDuty, subject }));
     expect(error.message).toContain("subject");
   }
 
   for (const expected of ["", "   ", "a".repeat(2001)]) {
-    const error = await errorOf(callAstra(call, "astra_duty_get", { ...baseDuty, expected }));
+    const error = await errorOf(callRemoteDuty(call, defaultTools, "get", { ...baseDuty, expected }));
     expect(error.message).toContain("expected");
   }
 
@@ -170,7 +202,7 @@ test("validates duty fields before calling", async () => {
     Number.POSITIVE_INFINITY,
     "5" as unknown as number,
   ]) {
-    const error = await errorOf(callAstra(call, "astra_duty_submit", { ...baseDuty, dueAt }));
+    const error = await errorOf(callRemoteDuty(call, defaultTools, "submit", { ...baseDuty, dueAt }));
     expect(error.message).toContain("dueAt");
   }
 
@@ -179,27 +211,29 @@ test("validates duty fields before calling", async () => {
 
 test("accepts boundary key length and text lengths", async () => {
   const duty: Duty = { key: "a".repeat(128), subject: "s".repeat(500), expected: "e".repeat(2000), dueAt: 0 };
-  const delivery = await callAstra(
+  const delivery = await callRemoteDuty(
     async () => ({ structuredContent: accepted(duty, { status: "pending" }) }),
-    "astra_duty_submit",
+    defaultTools,
+    "submit",
     duty,
   );
   expect(delivery).toEqual({ ...duty, status: "pending" });
 });
 
-test("rejects unsupported tools without calling", async () => {
+test("rejects unsupported operations without calling", async () => {
   let calls = 0;
   const error = await errorOf(
-    callAstra(
+    callRemoteDuty(
       async () => {
         calls += 1;
         return { structuredContent: accepted(baseDuty) };
       },
-      "astra_other" as never,
+      defaultTools,
+      "other" as never,
       baseDuty,
     ),
   );
-  expect(error.message).toContain("tool");
+  expect(error.message).toBe("remote duty operation is not supported");
   expect(calls).toBe(0);
 });
 
@@ -219,16 +253,17 @@ test("incoming terms must match exactly", async () => {
   for (const payload of mismatches) {
     let calls = 0;
     const error = await errorOf(
-      callAstra(
+      callRemoteDuty(
         async () => {
           calls += 1;
           return { structuredContent: payload };
         },
-        "astra_duty_submit",
+        defaultTools,
+        "submit",
         duty,
       ),
     );
-    expect(error.message).toBe("astra response is malformed");
+    expect(error.message).toBe("remote duty response is malformed");
     expect(calls).toBe(1);
   }
 });
@@ -237,27 +272,29 @@ test("validates incoming status and done receipt", async () => {
   const badStatuses = ["", "queued", "DONE", 1, undefined];
   for (const status of badStatuses) {
     const payload = { ...accepted(baseDuty), status };
-    const error = await errorOf(callAstra(async () => ({ structuredContent: payload }), "astra_duty_submit", baseDuty));
-    expect(error.message).toBe("astra response is malformed");
+    const error = await errorOf(callRemoteDuty(async () => ({ structuredContent: payload }), defaultTools, "submit", baseDuty));
+    expect(error.message).toBe("remote duty response is malformed");
   }
 
   for (const receipt of [undefined, "", "   ", 5]) {
     const payload: Record<string, unknown> = { ...accepted(baseDuty), status: "done" };
     if (receipt !== undefined) payload.receipt = receipt;
-    const error = await errorOf(callAstra(async () => ({ structuredContent: payload }), "astra_duty_submit", baseDuty));
-    expect(error.message).toBe("astra response is malformed");
+    const error = await errorOf(callRemoteDuty(async () => ({ structuredContent: payload }), defaultTools, "submit", baseDuty));
+    expect(error.message).toBe("remote duty response is malformed");
   }
 
-  const done = await callAstra(
+  const done = await callRemoteDuty(
     async () => ({ structuredContent: accepted(baseDuty, { status: "done", receipt: "receipt-7" }) }),
-    "astra_duty_submit",
+    defaultTools,
+    "submit",
     baseDuty,
   );
   expect(done).toEqual(accepted(baseDuty, { status: "done", receipt: "receipt-7" }));
 
-  const pendingWithReceipt = await callAstra(
+  const pendingWithReceipt = await callRemoteDuty(
     async () => ({ structuredContent: accepted(baseDuty, { status: "pending", receipt: "note" }) }),
-    "astra_duty_submit",
+    defaultTools,
+    "submit",
     baseDuty,
   );
   expect(pendingWithReceipt.receipt).toBe("note");
@@ -265,7 +302,7 @@ test("validates incoming status and done receipt", async () => {
 
 test("incoming extra fields are stripped", async () => {
   const payload = { ...accepted(baseDuty), secret: "hidden", extra: { nested: true } };
-  const delivery = await callAstra(async () => ({ structuredContent: payload }), "astra_duty_submit", baseDuty);
+  const delivery = await callRemoteDuty(async () => ({ structuredContent: payload }), defaultTools, "submit", baseDuty);
   expect(delivery).toEqual(accepted(baseDuty));
   expect(Object.keys(delivery).sort()).toEqual(["expected", "key", "status", "subject"]);
 });
@@ -289,16 +326,17 @@ test("malformed MCP results are rejected with sanitized errors", async () => {
   for (const result of malformed) {
     let calls = 0;
     const error = await errorOf(
-      callAstra(
+      callRemoteDuty(
         async () => {
           calls += 1;
           return result;
         },
-        "astra_duty_submit",
+        defaultTools,
+        "submit",
         baseDuty,
       ),
     );
-    expect(error.message).toBe("astra response is malformed");
+    expect(error.message).toBe("remote duty response is malformed");
     expect(error.message).not.toContain("secret-payload");
     expect(calls).toBe(1);
   }
@@ -307,7 +345,7 @@ test("malformed MCP results are rejected with sanitized errors", async () => {
 test("tool errors and transport failures are sanitized and never retried", async () => {
   let calls = 0;
   const toolError = await errorOf(
-    callAstra(
+    callRemoteDuty(
       async () => {
         calls += 1;
         return {
@@ -316,26 +354,28 @@ test("tool errors and transport failures are sanitized and never retried", async
           structuredContent: accepted(baseDuty),
         };
       },
-      "astra_duty_submit",
+      defaultTools,
+      "submit",
       baseDuty,
     ),
   );
-  expect(toolError.message).toBe("astra tool returned an error");
+  expect(toolError.message).toBe("remote duty tool returned an error");
   expect(toolError.message).not.toContain("secret-token");
   expect(calls).toBe(1);
 
   calls = 0;
   const transportError = await errorOf(
-    callAstra(
+    callRemoteDuty(
       async () => {
         calls += 1;
         throw new Error("connect failed with secret-token");
       },
-      "astra_duty_get",
+      defaultTools,
+      "get",
       baseDuty,
     ),
   );
-  expect(transportError.message).toBe("astra call failed");
+  expect(transportError.message).toBe("remote duty call failed");
   expect(transportError.message).not.toContain("secret-token");
   expect(calls).toBe(1);
 });
@@ -345,82 +385,86 @@ test("cancellation stops before calling and maps abort failures", async () => {
   preAborted.abort();
   let calls = 0;
   const beforeError = await errorOf(
-    callAstra(
+    callRemoteDuty(
       async () => {
         calls += 1;
         return { structuredContent: accepted(baseDuty) };
       },
-      "astra_duty_submit",
+      defaultTools,
+      "submit",
       baseDuty,
       preAborted.signal,
     ),
   );
   expect(beforeError.name).toBe("AbortError");
-  expect(beforeError.message).toBe("astra call cancelled");
+  expect(beforeError.message).toBe("remote duty call cancelled");
   expect(calls).toBe(0);
 
   calls = 0;
   const abortError = await errorOf(
-    callAstra(
+    callRemoteDuty(
       async () => {
         calls += 1;
         const error = new Error("host aborted");
         error.name = "AbortError";
         throw error;
       },
-      "astra_duty_submit",
+      defaultTools,
+      "submit",
       baseDuty,
     ),
   );
   expect(abortError.name).toBe("AbortError");
-  expect(abortError.message).toBe("astra call cancelled");
+  expect(abortError.message).toBe("remote duty call cancelled");
   expect(calls).toBe(1);
 
   const controller = new AbortController();
   calls = 0;
   const duringError = await errorOf(
-    callAstra(
+    callRemoteDuty(
       async () => {
         calls += 1;
         controller.abort();
         return { structuredContent: accepted(baseDuty) };
       },
-      "astra_duty_submit",
+      defaultTools,
+      "submit",
       baseDuty,
       controller.signal,
     ),
   );
   expect(duringError.name).toBe("AbortError");
-  expect(duringError.message).toBe("astra call cancelled");
+  expect(duringError.message).toBe("remote duty call cancelled");
   expect(calls).toBe(1);
 
   const rejectController = new AbortController();
   calls = 0;
   const rejectedDuring = await errorOf(
-    callAstra(
+    callRemoteDuty(
       async () => {
         calls += 1;
         rejectController.abort();
         throw new Error("secret-token");
       },
-      "astra_duty_submit",
+      defaultTools,
+      "submit",
       baseDuty,
       rejectController.signal,
     ),
   );
   expect(rejectedDuring.name).toBe("AbortError");
-  expect(rejectedDuring.message).toBe("astra call cancelled");
+  expect(rejectedDuring.message).toBe("remote duty call cancelled");
   expect(calls).toBe(1);
 });
 
-test("stateless Astra HTTP uses host credentials, correlates responses and never redirects or retries", async () => {
+test("stateless remote MCP HTTP uses host credentials, enforces tool allowlist, correlates responses and never redirects or retries", async () => {
   const calls: unknown[] = [];
   let mode = "ok";
   let redirected = false;
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
-      if (new URL(request.url).pathname !== "/astra/mcp") {
+      if (new URL(request.url).pathname !== "/remote/mcp") {
         redirected = true;
         return new Response("unexpected");
       }
@@ -431,33 +475,46 @@ test("stateless Astra HTTP uses host credentials, correlates responses and never
       const delivery = { ...baseDuty, status: "waiting" };
       return Response.json({
         jsonrpc: "2.0", id: mode === "wrong" ? "wrong" : rpc.id,
-        result: rpc.params.name === "astra_duty_get"
+        result: rpc.params.name === "remote_duty_get"
           ? { content: [{ type: "text", text: JSON.stringify(delivery) }] }
           : { structuredContent: delivery },
       });
     },
   });
   try {
-    const url = new URL("/astra/mcp", server.url).href;
+    const url = new URL("/remote/mcp", server.url).href;
     let bearer = "first";
     const token = () => bearer;
-    const call = astraHttp({ url, token });
-    expect((await callAstra(call, "astra_duty_submit", baseDuty)).status).toBe("waiting");
+    const mutableTools = { submit: "remote_duty_submit", get: "remote_duty_get" };
+    const call = remoteDutyHttp({ url, token, tools: mutableTools });
+    mutableTools.submit = "mutated_tool";
+    expect((await callRemoteDuty(call, defaultTools, "submit", baseDuty)).status).toBe("waiting");
     bearer = "second";
-    expect((await callAstra(call, "astra_duty_get", baseDuty)).status).toBe("waiting");
+    expect((await callRemoteDuty(call, defaultTools, "get", baseDuty)).status).toBe("waiting");
     expect(calls).toEqual([
-      ["Bearer first", "tools/call", { name: "astra_duty_submit", arguments: baseDuty }],
-      ["Bearer second", "tools/call", { name: "astra_duty_get", arguments: { key: baseDuty.key } }],
+      ["Bearer first", "tools/call", { name: "remote_duty_submit", arguments: baseDuty }],
+      ["Bearer second", "tools/call", { name: "remote_duty_get", arguments: { key: baseDuty.key } }],
     ]);
     for (mode of ["wrong", "redirect", "oversize"]) {
-      await expect(call("astra_duty_get", { key: baseDuty.key })).rejects.toThrow("Astra MCP request failed");
+      await expect(call("remote_duty_get", { key: baseDuty.key })).rejects.toThrow("remote MCP request failed");
     }
-    await expect(call("other", {})).rejects.toThrow("unsupported");
-    await expect(call("astra_duty_get", {}, AbortSignal.abort())).rejects.toThrow("cancelled");
+    bearer = "bad token\r\n";
+    await expect(call("remote_duty_get", { key: baseDuty.key })).rejects.toThrow("remote MCP request failed");
+    bearer = "valid";
+    await expect(call("mutated_tool", {})).rejects.toThrow("unsupported remote duty tool");
+    await expect(call("other", {})).rejects.toThrow("unsupported remote duty tool");
+    await expect(call("remote_duty_get", {}, AbortSignal.abort())).rejects.toThrow("cancelled");
     expect(calls).toHaveLength(5);
     expect(redirected).toBeFalse();
-    for (const unsafe of ["http://example.org", "https://user@example.org", url + "?token=secret"]) {
-      expect(() => astraHttp({ url: unsafe, token })).toThrow("invalid Astra endpoint");
+    for (const unsafe of ["http://example.org", "https://user@example.org", url + "?token=secret", url + "#frag"]) {
+      expect(() => remoteDutyHttp({ url: unsafe, token, tools: defaultTools })).toThrow("invalid remote MCP endpoint");
+    }
+    for (const badTools of [
+      { submit: "", get: "duty_get" },
+      { submit: "duty_submit", get: "bad/tool" },
+      { submit: "same", get: "same" },
+    ]) {
+      expect(() => remoteDutyHttp({ url, token, tools: badTools })).toThrow("remote duty tools are invalid");
     }
   } finally {
     server.stop(true);
