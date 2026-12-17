@@ -202,17 +202,34 @@ export function rinDefinition(options: RinDefinitionOptions): AgentOffer {
   }
   const selfEdit = options.selfEdit ?? "off";
   const charterMode = options.charterMode ?? "ask";
+  const initiative = options.initiative;
+  const generation = initiative?.generation;
   return {
     name: RIN_AGENT,
     ...seat,
     character: (options.core ?? CORE).text,
-    prompt: workText({ selfEdit, charterMode }) + (options.initiative?.astra
-      ? "\nUse initiative.delegate only for exact owner-authorized assignments. Astra alone executes them. Reconcile with initiative.refresh. Never repeat an uncertain delivery or create another case for it."
-      : ""),
+    prompt: [
+      workText({ selfEdit, charterMode }),
+      ...(initiative?.astra ? [
+        "Use initiative.delegate only for exact owner-authorized assignments. Astra alone executes them. Reconcile with initiative.refresh. Never repeat an uncertain delivery or create another case for it.",
+      ] : []),
+      ...(initiative?.development ? [
+        "Read initiative.view for the owner's tracked development runs. Check initiative.get for a verified receipt. Keep completed work quiet. On an uncertain result ask what is needed without retrying, opening another case or creating a task.",
+      ] : []),
+      ...(generation ? [
+        "Use initiative.generate for an authorized private app, report or workflow and inspect initiative.preview. For each review, permission decision or restore ask through rin.initiative.request with the exact action and input. Only after owner confirmation use that identical input. Check initiative.generation for the verified result.",
+        "For a private report, use initiative.report with the draft key and digest. Answer the owner without publishing it. Read an active release through initiative.dataset with its exact id and digest.",
+      ] : []),
+    ].join("\n"),
     hands: [
       ...HANDS,
       ...(options.initiative ? ["initiative.view"] : []),
       ...(options.initiative && options.initiative.modules?.duty !== false ? ["initiative.get"] : []),
+      ...(generation ? [
+        "initiative.generate", "initiative.generation", "initiative.preview", "initiative.report", "initiative.dataset",
+        "rin.initiative.request",
+        "initiative.review", "initiative.restore", ...(generation.approve ? ["initiative.approve"] : []),
+      ] : []),
       ...(options.initiative?.astra && options.initiative.modules?.duty !== false ? ["initiative.delegate", "initiative.refresh"] : []),
       ...(charterMode === "auto" ? ["rin.charter.learn"] : []),
       ...(selfEdit !== "off" ? ["rin.self.install"] : []),

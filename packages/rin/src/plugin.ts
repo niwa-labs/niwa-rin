@@ -1,5 +1,7 @@
 import { Attention as InitiativeAttention } from "@niwa-labs/niwa-initiative/records";
 import type { PersonalInitiative } from "./initiative.ts";
+import { authorizedDevelopment, isDevelopmentKey } from "./development.ts";
+import { installGenerationConsent } from "./generation-consent.ts";
 /**
  * The Rin plugin: her definition, her attention, the corrections she learns from and her charter, on a host.
  *
@@ -707,6 +709,9 @@ export function rinPlugin(options: RinOptions): Plugin {
       return run;
     };
 
+    if (options.initiative?.generation)
+      installGenerationConsent(api, options.initiative.owner, !!options.initiative.generation.approve, whoIs, serially);
+
     // ---- occasions -----------------------------------------------------------------------------------------
 
     /** Decide the occasion transition for a notice without duplicating action vs handler logic. */
@@ -888,6 +893,8 @@ export function rinPlugin(options: RinOptions): Plugin {
       const owner = options.initiative.owner;
       api.on(InitiativeAttention, { id: "initiative-attention" }, async (event, ctx, stored) => {
         if (event.namespace !== "rin" || event.user !== owner) return;
+        if (event.open && isDevelopmentKey(event.key) &&
+          !authorizedDevelopment(journal(), options.initiative?.development, event.key)) return;
         const key = "initiative:" + new Bun.CryptoHasher("sha256").update(JSON.stringify([owner, event.key])).digest("hex");
         const detail = event.subject + "\n" + event.reason;
         const text = detail.length <= 2000 ? detail :
@@ -913,6 +920,9 @@ export function rinPlugin(options: RinOptions): Plugin {
     api.on(RunFinished, { id: "run-finished", requires: [RunFinished] }, async (data, ctx, stored) => {
       const requested = journal()?.find({ type: RunRequested.name, field: "run", equals: data.run })[0];
       if (requested === undefined || whoIs(requested.actor) !== "rin") return;
+      // The shared duty already reconciles this run, quietly on success and once on failure.
+      if (options.initiative?.modules?.duty !== false &&
+        authorizedDevelopment(journal(), options.initiative?.development, "dev:" + data.run)) return;
       const asked = RunRequested.schema.safeParse(requested.data);
       if (!asked.success) return;
       const label = asked.data.label ?? asked.data.file;

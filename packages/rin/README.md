@@ -245,3 +245,83 @@ caseReview switch again. The built-in mapper passes opaque identifiers
 and fixed descriptions only. To support broader reasoning supply explicit
 additional sources with bounded evidence selected by the owner. Never feed
 a whole inbox or transcript. Omit the observer to make no model calls.
+
+### Personal development and generated Apps
+
+`fullPersonalInitiative` enables duty tracking, attention, observation and
+reflection together. Pass its return value to `rin({ bind, role, initiative })`.
+The helper needs a real structured-output harness and a host-owned client
+restricted to isolated sessions. Install the development plugin separately.
+The host provides its own identity checks and service clients in this example.
+
+```ts
+import { actionName } from "@niwa-labs/niwa/core";
+import { fullPersonalInitiative } from "@niwa-labs/niwa-rin";
+
+const initiative = fullPersonalInitiative({
+  owner: localOwnerId,
+  development: {
+    authorize: (principal) => principal.kind === "owner",
+    verify: ({ run, receipt, record }) => proofStore.matches(run, receipt, record),
+  },
+  session: {
+    harness: observerHarness,
+    cwd: isolatedDirectory,
+    call: (name, input) => sessionClient.call(actionName(name), input),
+  },
+  generation: {
+    authorize: (scope, request) =>
+      scope.user === localOwnerId && approvedAssignments.matches(request),
+    apps: (_, name, input) => appsService.call(actionName(name), input),
+    approve: (_, input) => ownerService.call(actionName("app.approve"), input),
+  },
+});
+```
+
+The development policy receives the authenticated launch principal and run
+ID. To follow another assistant, authorize its exact session identity here.
+Rin checks the host-issued `dev.accepted` admission, the exact launch
+operation, the registered `dev/start` built-in, version, contract and requesting
+principal in the journal. Launching the same built-in directly or copying its
+label and arguments cannot enroll an unrelated run.
+These checks apply again on read and before a model scan. The model sees
+only fixed descriptions and run IDs. No task body, directory, direct message
+or transcript enters this feed. A custom source needs an explicit
+`observation.authorize` policy.
+
+Each authorized run has one `dev:<run>` duty. The original process executes
+the work. A structured done result with an executor receipt closes the duty
+quietly and preserves the finishing journal record ID. The optional
+`development.verify` hook checks that reference against an additional proof
+store. Failure, blockage or missing proof opens one normal Rin occasion.
+Cancellation closes quietly. No case or task is copied. Manual submit and
+check actions cannot overwrite the tracked result. Use `initiative.view` or
+`initiative.get` to inspect it.
+
+Generation is optional. The shared generator receives the authorized brief
+and field descriptions in a separate tool-free session. Its built-in sources
+are scoped deliveries and findings. Keep the Apps service and owner approval
+client outside that session. Omit `generation.approve` to reserve permission
+changes for the owner's Apps client.
+
+For a private report, Rin can read `initiative.report({ key, digest })`
+while the report is a draft and reply directly to its owner. No publication
+is needed. An approved active release uses `initiative.dataset({ id, digest })`.
+Both reads recheck the host's data access policy.
+
+After inspecting `initiative.preview`, Rin calls `rin.initiative.request` with
+the exact action and input. For example, the input for a draft release is
+`{ action: "initiative.review", input: { key, digest, allow: true } }`.
+The owner answers the resulting owner-only request. Rin can then call that
+action with those same arguments. Permission approval uses
+`initiative.approve` with a version and decision. A rollback uses
+`initiative.restore` with the current version. Each requires its own owner
+decision. A changed version, opposite decision or unrelated request cannot
+reuse consent. A host should grant Rin no direct Apps write or approval
+actions.
+
+The development and consent tests use temporary homes and a fake model.
+A composition that includes Apps can run the cross-package acceptance check
+by passing a fresh `apps()` plugin to `acceptPersonalGeneration` in
+`test/accept-generation.ts`. It publishes two private fixture versions in a
+temporary home, checks approval and revocation, then verifies rollback.
