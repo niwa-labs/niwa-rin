@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.1 — 2026-12-18
+
+- Add a zero-dependency live-event bridge for optional `watch`, `triage`,
+  and `swarm` records (`ProactiveDeliveryMode`, `ProactiveDeliveryPolicy`),
+  defaulting optional event and Continuity delivery to `"next-contact"` so
+  updates wait held until the owner's next contact with no unsolicited turns
+  or quiet-hours sends.
+- Surface active and interrupted Continuity workstreams in `rin.now`
+  (`workstream` personal items), `rin.briefing`, and the Rin Now screen,
+  reconcile stale workstream interruptions on restart and verified
+  `continuity.view.changed` reads, filter nested child/subagent identifiers
+  from anomalies and workstream views, and move Continuity timeouts onto the
+  injected host clock.
+- Add full-stack Rin and Continuity working-day, holdout-day, and opt-in
+  hybrid timeline suites verifying real child subagent lineage, watch/triage
+  anomalies, swarm outcomes and decisions, quiet hours, and idempotent hard
+  restarts, and stabilize the Cockpit composition fixture with an unconfined
+  test sandbox.
+- Update dependencies to `@niwa-labs/niwa` `^0.10.8` and `@niwa-labs/niwa-*`
+  `^0.7.2`.
+
 ## 0.7.0 — 2026-12-17
 
 - Track authorized `dev/start` development runs in personal initiative,
