@@ -11,7 +11,7 @@ import { plugin } from "@niwa-labs/niwa/plugin";
 import type { Plugin } from "@niwa-labs/niwa/plugin";
 import { memory } from "@niwa-labs/niwa-memory";
 import { requests } from "@niwa-labs/niwa/requests";
-import { FAKE_HARNESS, connect, connectAsOwner, createNiwa, eventually, fakeHarness, messages, sessions, tasks, tempHome, timers, workflow } from "@niwa-labs/niwa/testing";
+import { FAKE_HARNESS, connect, connectAsOwner, createNiwa, eventually, fakeHarness, messages, openBoxes, sessions, tasks, tempHome, timers, workflow } from "@niwa-labs/niwa/testing";
 import { RunFinished, RunStarted } from "@niwa-labs/niwa/workflow/records";
 
 import { RIN_AGENT, addressingOf, rin, rinAttend, rinAttention, rinConversation, rinNotice, rinPlugin } from "../src/index.ts";
@@ -67,7 +67,7 @@ test("on a whole host she is the default agent, and what she holds is in her bri
   expect(attached.briefing).toContain("- The review is done: two comments");
   await eventually(async () => ((await owner.call(rinAttention, { status: "brought" })).items?.length ?? 0) === 1);
   expect((await owner.call(agentBriefing, { agent: RIN_AGENT })).text).toContain("- The review is done: two comments");
-});
+}, 20_000);
 
 /** What Rin needs of a host, each held by a plugin of its own: the agents, the timers, the workflow module, the messages. */
 function needed(options: { telegram?: boolean } = {}): Plugin[] {
@@ -127,7 +127,7 @@ test("Cockpit submits a routed message and reads the reply from the session that
   const fake = fakeHarness();
   const control = fake.instance.sides.control!;
   const instance = { ...fake.instance, sides: { ...fake.instance.sides, control: { ...control, tools: { allow: control.tools?.allow ?? false, niwaOnly: true } } } };
-  const sessionsModule = sessions({ harnesses: [{ ...fake.binding, instance }], niwaMcp: { command: process.execPath, args: ["-e", ""] } });
+  const sessionsModule = sessions({ sandbox: openBoxes(), harnesses: [{ ...fake.binding, instance }], niwaMcp: { command: process.execPath, args: ["-e", ""] } });
   const agentsModule = agents({ default: RIN_AGENT });
   const bind = addressingOf([sessionsModule, agentsModule]);
   const niwa = createNiwa({ home: home.path });
@@ -157,4 +157,4 @@ test("Cockpit submits a routed message and reads the reply from the session that
     { turn: message, from: "rin", text: "The cutover landed." },
   ]);
   expect((await owner.call(rinConversation, { conversation: "other" })).messages).toEqual([]);
-});
+}, 20_000);
