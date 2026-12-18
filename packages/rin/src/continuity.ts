@@ -57,8 +57,7 @@ import type { ContinuityWs, Now, NowIn, Personal, PersonalItem } from "./now-con
 import {
   boundEventText,
   eventOccasionKey,
-  isOptionalEventKey,
-  looksLikeChildText,
+  isChildIdentifier,
   normalizeProactiveDelivery,
 } from "./events.ts";
 import type { ProactiveDeliveryMode, ProactiveDeliveryPolicy } from "./events.ts";
@@ -88,6 +87,17 @@ const DEFAULT_BRIEFING_TIMEOUT_MS = 200;
 /** ~700 tokens state budget for Continuity summary in Rin's briefing (Specification Section 4.7). */
 const CONTINUITY_BRIEFING_MAX_BYTES = 700 * 4;
 const SIGNAL_TEXT_MAX = 2000;
+const WORKSTREAM_KEY_PREFIX = "continuity-ws:";
+const CONTINUITY_WORKSTREAM_GET_ACTION = actionName("continuity.workstream.get");
+
+/** Core workstream fields verified through `continuity.workstream.get` (ignores detail payload fields). */
+const WorkstreamCore = z.object({
+  id: z.string().min(1).max(256),
+  scope: z.string().min(1).max(256),
+  state: z.enum(["provisional", "active", "waiting", "done", "archived"]),
+  rev: z.number().int().positive(),
+  changedAt: z.number().int().nonnegative(),
+});
 const SHORT_MAX = 240;
 
 const CONTINUITY_OVERVIEW_ACTION = actionName("continuity.overview");
@@ -309,6 +319,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
 
   // Runtime-only state (rebuilt from SQLite + journal on restart; zero new DB tables).
   const keyMeta = new Map<string, { readonly scopeId: string; readonly signalId: string }>();
+  const workstreamKeyMeta = new Map<string, { readonly scopeId: string; readonly workstreamId: string }>();
   const promiseSignalByCommitment = new Map<string, { readonly scopeId: string; readonly signalId: string }>();
   const seenDedupRevs = new Set<string>();
   const suppressedKeys = new Set<string>();
@@ -324,15 +335,27 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
   const resolveKeyMeta = (key: string): { readonly scopeId: string; readonly signalId: string } | undefined =>
     keyMeta.get(key) ?? parseContinuityOccasionKey(key);
 
+  const parseWorkstreamOccasionKey = (
+    key: string,
+  ): { readonly scopeId: string; readonly workstreamId: string } | undefined => {
+    const known = workstreamKeyMeta.get(key);
+    if (known !== undefined) return known;
+    if (!key.startsWith(WORKSTREAM_KEY_PREFIX)) return undefined;
+    const rest = key.slice(WORKSTREAM_KEY_PREFIX.length);
+    const separator = rest.lastIndexOf("/");
+    if (separator <= 0 || separator === rest.length - 1) return undefined;
+    return { scopeId: rest.slice(0, separator), workstreamId: rest.slice(separator + 1) };
+  };
+
+  const isChildWorkstreamOccasion = (key: string): boolean => {
+    const parsed = parseWorkstreamOccasionKey(key);
+    return parsed !== undefined && isChildIdentifier(parsed.workstreamId);
+  };
+
   const scopeOfOccasionKey = (key: string): string | undefined => {
     const meta = resolveKeyMeta(key);
     if (meta !== undefined) return meta.scopeId;
-    if (key.startsWith("continuity-ws:")) {
-      const rest = key.slice("continuity-ws:".length);
-      const separator = rest.lastIndexOf("/");
-      if (separator > 0) return rest.slice(0, separator);
-    }
-    return undefined;
+    return parseWorkstreamOccasionKey(key)?.scopeId;
   };
 
   const scopeMatches = (key: string | undefined, scope: string | undefined): boolean => {
@@ -617,24 +640,31 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     readonly interrupted: boolean;
   }
 
-  const workstreamViews = (board: ContinuityBoard, scope?: string): WorkstreamView[] => {
+  const isInterruptedWorkstream = (ws: {
+    readonly scope: string;
+    readonly id: string;
+    readonly state: string;
+    readonly rev: number;
+    readonly changedAt: number;
+  }): boolean => {
+    if (ws.state !== "active" && ws.state !== "waiting") return false;
     const since = servingSince ?? safeEpoch(now());
+    const snapshot = startupStreams?.get(`${ws.scope}\0${ws.id}`);
+    return (
+      ws.changedAt < since ||
+      (snapshot !== undefined &&
+        snapshot.scope === ws.scope &&
+        snapshot.rev === ws.rev &&
+        snapshot.changedAt === ws.changedAt)
+    );
+  };
+
+  const workstreamViews = (board: ContinuityBoard, scope?: string): WorkstreamView[] => {
     return board.streams.items
       .filter((ws) => ws.state === "provisional" || ws.state === "active" || ws.state === "waiting")
       .filter((ws) => scope === undefined || ws.scope === scope)
-      .filter((ws) => !looksLikeChildText(ws.id, ws.title, ws.goal, ws.delta?.text ?? ""))
-      .map((ws) => {
-        const snapshot = startupStreams?.get(`${ws.scope}\0${ws.id}`);
-        const previouslyActive = ws.state === "active" || ws.state === "waiting";
-        const interrupted =
-          previouslyActive &&
-          (ws.changedAt < since ||
-            (snapshot !== undefined &&
-              snapshot.scope === ws.scope &&
-              snapshot.rev === ws.rev &&
-              snapshot.changedAt === ws.changedAt));
-        return { ws, interrupted };
-      })
+      .filter((ws) => !isChildIdentifier(ws.id))
+      .map((ws) => ({ ws, interrupted: isInterruptedWorkstream(ws) }))
       .sort((a, b) => b.ws.changedAt - a.ws.changedAt || a.ws.id.localeCompare(b.ws.id));
   };
 
@@ -718,7 +748,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
       if (row.subject.kind === "occasion") {
         const occ = occasionById.get(row.subject.occasion) ?? getOccasion(api.db.client, row.subject.occasion);
         if (occ !== undefined && isCaseKey(occ.key) && !cases.hasOpenOccasion(occ.key)) continue;
-        if (occ !== undefined && isOptionalEventKey(occ.key) && looksLikeChildText(row.text)) continue;
+        if (occ !== undefined && isChildWorkstreamOccasion(occ.key)) continue;
         const meta = occ === undefined ? undefined : resolveKeyMeta(occ.key);
         if (!scopeMatches(occ?.key, input.scope)) continue;
         coveredOccasions.add(row.subject.occasion);
@@ -754,7 +784,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
       if (coveredOccasions.has(occ.occasion)) continue;
       if (occ.decision === "silent") continue;
       if (isCaseKey(occ.key)) continue;
-      if (isOptionalEventKey(occ.key) && looksLikeChildText(occ.text)) continue;
+      if (isChildWorkstreamOccasion(occ.key)) continue;
       const meta = resolveKeyMeta(occ.key);
       if (!scopeMatches(occ.key, input.scope)) continue;
       const signalId = meta?.signalId ?? linkedPromiseSignalForText(`${occ.key} ${occ.text}`, input.scope);
@@ -827,10 +857,10 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     const childSignalIds = new Set<string>();
     if (board !== undefined) {
       for (const ws of board.streams.items) {
-        if (looksLikeChildText(ws.id, ws.title, ws.goal, ws.delta?.text ?? "")) childStreamIds.add(ws.id);
+        if (isChildIdentifier(ws.id)) childStreamIds.add(ws.id);
       }
       for (const sig of board.attention.items) {
-        if (childStreamIds.has(sig.stream) || looksLikeChildText(sig.stream, sig.title, sig.why)) {
+        if (childStreamIds.has(sig.stream) || isChildIdentifier(sig.stream)) {
           childSignalIds.add(sig.id);
         }
       }
@@ -972,8 +1002,12 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     try {
       const parsed = ContinuityViewChangedEnvelope.safeParse(rawData);
       if (!parsed.success) return;
-      if (continuityUnavailable || parsed.data.data.sections.includes("attention")) {
+      const sections = parsed.data.data.sections;
+      if (continuityUnavailable || sections.includes("attention")) {
         await reconcileContinuityOccasions(ctx);
+      }
+      if (sections.includes("streams")) {
+        await reconcileWorkstreamOccasions();
       }
     } catch {
       // Optional Continuity failures never break Rin.
@@ -992,6 +1026,10 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     }
     const parsed = ContinuityBoard.safeParse(raw);
     if (!parsed.success) return;
+    for (const ws of parsed.data.streams.items) {
+      const key = eventOccasionKey("continuity-ws", ws.scope, ws.id);
+      workstreamKeyMeta.set(key, { scopeId: ws.scope, workstreamId: ws.id });
+    }
     if (captureStartup && startupStreams === undefined) {
       // Remember which streams were already active at the host boundary, so a same-clock restart
       // still surfaces them while newly created or resumed streams are never marked interrupted.
@@ -1018,6 +1056,92 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
       } else if (deliveryMode === "off") {
         deps.recordNoteFromService(result.occasion);
       }
+    }
+  };
+
+  /**
+   * Close open `continuity-ws:` occasions only after a verified resume/completion signal.
+   * Failed/partial board reads leave every unrelated occasion and held item untouched; an absent
+   * stream is confirmed through `continuity.workstream.get` instead of assuming absence means done.
+   */
+  const reconcileWorkstreamOccasions = async (): Promise<void> => {
+    if (!serving || !api.db.open) return;
+    if (api.actionMeta(String(CONTINUITY_OVERVIEW_ACTION)) === undefined) return;
+    const openItems: Array<{
+      readonly occasion: OccasionId;
+      readonly key: string;
+      readonly scopeId: string;
+      readonly workstreamId: string;
+    }> = [];
+    for (const occ of listOpenOccasions(api.db.client)) {
+      if (!occ.key.startsWith(WORKSTREAM_KEY_PREFIX)) continue;
+      const parsed = parseWorkstreamOccasionKey(occ.key);
+      if (parsed === undefined) continue;
+      openItems.push({ occasion: occ.occasion, key: occ.key, ...parsed });
+    }
+    if (openItems.length === 0) return;
+
+    const boardResult = await callAsCallerWithTimeout<unknown>(
+      { kind: "host" },
+      undefined,
+      CONTINUITY_OVERVIEW_ACTION,
+      { limit: 10 },
+      overviewTimeoutMs,
+    );
+    if (!boardResult.ok) return;
+    const parsedBoard = ContinuityBoard.safeParse(boardResult.value);
+    if (!parsedBoard.success) return;
+    const streamsByKey = new Map<string, ContinuityWs>();
+    for (const ws of parsedBoard.data.streams.items) {
+      const key = eventOccasionKey("continuity-ws", ws.scope, ws.id);
+      workstreamKeyMeta.set(key, { scopeId: ws.scope, workstreamId: ws.id });
+      streamsByKey.set(key, ws);
+    }
+    const hasGet = api.actionMeta(CONTINUITY_WORKSTREAM_GET_ACTION) !== undefined;
+    for (const item of openItems) {
+      if (!serving || !api.db.open) return;
+      const current = getOccasion(api.db.client, item.occasion);
+      if (current === undefined || current.status !== "open") continue;
+      let verified:
+        | {
+            readonly id: string;
+            readonly scope: string;
+            readonly state: "provisional" | "active" | "waiting" | "done" | "archived";
+            readonly rev: number;
+            readonly changedAt: number;
+          }
+        | undefined;
+      const present = streamsByKey.get(item.key);
+      if (present !== undefined) {
+        verified = present;
+      } else if (hasGet) {
+        const fetched = await callAsCallerWithTimeout<unknown>(
+          { kind: "host" },
+          undefined,
+          CONTINUITY_WORKSTREAM_GET_ACTION,
+          { scope: item.scopeId, id: item.workstreamId },
+          overviewTimeoutMs,
+        );
+        if (!fetched.ok) continue;
+        const parsedDetail = WorkstreamCore.safeParse(fetched.value);
+        if (!parsedDetail.success) continue;
+        verified = parsedDetail.data;
+        workstreamKeyMeta.set(item.key, { scopeId: verified.scope, workstreamId: verified.id });
+      } else {
+        continue;
+      }
+      if (isInterruptedWorkstream(verified)) continue;
+      deps.noticeFromService(
+        {
+          key: item.key,
+          kind: "workstream",
+          text: boundEventText(`Continuity workstream ${verified.id} is ${verified.state}.`),
+          ends: true,
+        },
+        { kind: "niwa", by: "continuity" },
+        `continuity:workstream:end:${verified.scope}:${verified.id}:${String(verified.rev)}:${verified.state}`,
+      );
+      startupStreams?.delete(`${verified.scope}\0${verified.id}`);
     }
   };
 
@@ -1144,12 +1268,11 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
 
       const childStreams = new Set(
         board.streams.items
-          .filter((ws) => looksLikeChildText(ws.id, ws.title, ws.goal, ws.delta?.text ?? ""))
+          .filter((ws) => isChildIdentifier(ws.id))
           .map((ws) => ws.id),
       );
       const signals = board.attention.items.filter(
-        (sig) =>
-          !childStreams.has(sig.stream) && !looksLikeChildText(sig.stream, sig.title, sig.why),
+        (sig) => !childStreams.has(sig.stream) && !isChildIdentifier(sig.stream),
       );
       if (signals.length > 0) {
         blocks.push(

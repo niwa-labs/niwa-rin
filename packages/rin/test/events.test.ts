@@ -455,6 +455,21 @@ test("swarm completion, failure, attention, node and decision events open and re
   expect(w.sent).toEqual([]);
 });
 
+test("generic words in free-text subjects such as nested menus are not mistaken for child identifiers", async () => {
+  const w = await setupWorld();
+  const subject = "session:claude nested menus";
+  await w.emitEvent("watch.stuck", { subject, since: NOON - 1000, last: NOON, kind: "silent" });
+  await eventually(() =>
+    openOccasions(w).some((row) => row.kind === "anomaly" && row.text.includes("nested menus")),
+  );
+  await eventually(async () => {
+    const held = await w.owner.call(rinAttention, { status: "held", detail: "full" });
+    return held.items?.some((item) => item.text.includes("nested menus")) ?? false;
+  });
+  await w.emitEvent("watch.recovered", { subject, since: NOON - 1000, kind: "silent" });
+  await eventually(() => openOccasions(w).length === 0);
+});
+
 test("explicit proactive opt-in notifies Rin and allows now delivery; off keeps note only", async () => {
   const w = await setupWorld({ rinOptions: { continuity: { proactiveDelivery: "now" } } });
   await w.emitEvent("watch.stuck", {

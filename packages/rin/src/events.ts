@@ -32,16 +32,17 @@ export function isOptionalEventKey(key: string): boolean {
   return OPTIONAL_EVENT_PREFIXES.some((prefix) => key.startsWith(prefix));
 }
 
-const CHILD_TOKEN_RE = /(?:^|[^a-z0-9])(?:sub-?\d+|sub-?agent|child[\s_-]?session|nested)(?:$|[^a-z0-9])/i;
+// Structural child identifiers only: never match generic words in free text (e.g. "nested menus").
+const CHILD_IDENTIFIER_RE = /(?:^|[^a-z0-9])(?:sub-?\d+|sub-?agent|child[\s_-]?session)(?:$|[^a-z0-9])/i;
+
+/** Whether an identifier (session subject, workstream id, stream id) names a nested child agent. */
+export function isChildIdentifier(value: string): boolean {
+  return CHILD_IDENTIFIER_RE.test(value);
+}
 
 /** Whether a watch/triage subject names a nested subagent or child session. */
 export function isChildSubject(subject: string): boolean {
-  return CHILD_TOKEN_RE.test(subject);
-}
-
-/** Whether workstream text looks like a child/subagent fragment rather than top-level work. */
-export function looksLikeChildText(...parts: readonly (string | null | undefined)[]): boolean {
-  return CHILD_TOKEN_RE.test(parts.filter((part): part is string => typeof part === "string").join(" "));
+  return isChildIdentifier(subject);
 }
 
 const SAFE_SEGMENT_RE = /^[a-z0-9:._-]+$/;

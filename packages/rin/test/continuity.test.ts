@@ -104,6 +104,7 @@ interface MockContinuityControl {
   overviewDelayMs: number;
   overviewError?: Error;
   signalGetError?: Error;
+  workstreamGet?: (input: { scope?: string; id: string }) => unknown;
   boardFactory?: (input: z.output<typeof NowIn>, nowMs: number) => z.output<typeof ContinuityBoard>;
 }
 
@@ -175,6 +176,24 @@ function mockContinuityPlugin(control: MockContinuityControl, clock: TestClock):
           const found = scopeKey ?? [...control.signals.values()].find((sig) => sig.id === input.id);
           if (found === undefined) throw new Error("NOT_FOUND");
           return found;
+        },
+      }),
+    );
+
+    api.action(
+      action("continuity.workstream.get", {
+        description: "Mock workstream detail read for stale interruption reconciliation.",
+        input: z.object({
+          scope: z.string().min(1).max(256).optional(),
+          id: z.string().min(1).max(256),
+        }),
+        output: z.unknown(),
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input) => {
+          if (control.workstreamGet === undefined) throw new Error("NOT_FOUND");
+          return control.workstreamGet(input);
         },
       }),
     );
@@ -863,6 +882,8 @@ test("proactiveDelivery re-checks signal state right before telegram.send and dr
 
 test("rin.briefing appends a bounded ~700-token Continuity summary when relevant and emits metadata-only rin.now.changed", async () => {
   const w = await setupWorld({ withContinuity: true });
+  await eventually(() => w.continuity!.overviewCalls.length > 0);
+  await new Promise((resolve) => setTimeout(resolve, 25));
 
   // Non-empty streams and signals appear cleanly in briefing, bounded within 700-token state budget.
   const longGoal = "Detailed workstream progress summary. ".repeat(30);
@@ -951,6 +972,8 @@ test("rin.briefing appends a bounded ~700-token Continuity summary when relevant
 
 test("restart summaries surface active and interrupted workstreams in rin.now and rin.briefing while filtering child fragments and scopes", async () => {
   const w = await setupWorld({ withContinuity: true, start: NOON });
+  await eventually(() => w.continuity!.overviewCalls.length > 0);
+  await new Promise((resolve) => setTimeout(resolve, 25));
   const workstream = (overrides: {
     id: string;
     scope: string;
@@ -979,6 +1002,7 @@ test("restart summaries surface active and interrupted workstreams in rin.now an
     streams: {
       items: [
         workstream({ id: "ws-live", scope: "proj-a", title: "Live refactor", changedAt: NOON }),
+        workstream({ id: "ws-nested", scope: "proj-a", title: "Fix nested menus", changedAt: NOON }),
         workstream({ id: "ws-old", scope: "proj-a", title: "Interrupted migration", changedAt: NOON - 60_000 }),
         workstream({ id: "ws-sub-1", scope: "proj-a", title: "subagent audit fragment", changedAt: NOON - 30_000 }),
         workstream({ id: "ws-other", scope: "proj-b", title: "Other scope work", changedAt: NOON - 20_000 }),
@@ -994,17 +1018,19 @@ test("restart summaries surface active and interrupted workstreams in rin.now an
   const scopedNow = await w.owner.call(rinNow, { scope: "proj-a", limit: 10 });
   expect(scopedNow.availability).toBe("ready");
   const workItems = scopedNow.personal.items.filter((item) => item.kind === "workstream");
-  expect(workItems.map((item) => item.id)).toEqual(["ws-old", "ws-live"]);
+  expect(workItems.map((item) => item.id)).toEqual(["ws-old", "ws-live", "ws-nested"]);
   expect(workItems[0]?.text).toContain("Interrupted workstream: Interrupted migration");
   expect(workItems[1]?.text).toContain("Workstream: Live refactor");
+  expect(workItems[2]?.text).toContain("Workstream: Fix nested menus");
   expect(workItems[0]?.signalId).toBeNull();
-  expect(scopedNow.personal.brief).toBe("1 interrupted workstream and 1 active workstream.");
+  expect(scopedNow.personal.brief).toBe("1 interrupted workstream and 2 active workstreams.");
 
   const briefing = await w.owner.call(rinBriefing, { agent: "rin" });
   expect(briefing.text).toContain("Interrupted Continuity workstreams:");
   expect(briefing.text).toContain("Interrupted migration [interrupted, active]");
   expect(briefing.text).toContain("Active Continuity workstreams:");
   expect(briefing.text).toContain("Live refactor [active]");
+  expect(briefing.text).toContain("Fix nested menus [active]");
   expect(briefing.text).not.toContain("subagent audit fragment");
 });
 
@@ -1092,6 +1118,140 @@ test("same-clock restart surfaces a previously active stream once and resumed wo
   const resumedItem = resumedNow.personal.items.find((item) => item.kind === "workstream");
   expect(resumedItem?.text).toContain("Workstream: Persisted workstream");
   expect(resumedItem?.text).not.toContain("Interrupted");
+});
+
+test("continuity.view.changed closes resumed or completed workstream interruptions only on verified reads", async () => {
+  const makeWs = (
+    id: string,
+    title: string,
+    overrides: {
+      state?: "provisional" | "active" | "waiting" | "done" | "archived";
+      rev?: number;
+      changedAt?: number;
+    } = {},
+  ) => ({
+    id,
+    scope: "proj-a",
+    title,
+    goal: `Goal for ${title}`,
+    state: overrides.state ?? ("active" as const),
+    rev: overrides.rev ?? 1,
+    changedAt: overrides.changedAt ?? NOON - 60_000,
+    delta: { text: `Delta for ${title}`, refs: ["ev-ws"] },
+    openLoops: 1,
+    sessionCount: 1,
+    disputed: false,
+  });
+  const initial = [
+    makeWs("ws-resume", "Resume me"),
+    makeWs("ws-done", "Finish me"),
+    makeWs("ws-other", "Keep me"),
+  ];
+  let boardItems: z.output<typeof ContinuityBoard>["streams"]["items"] = [...initial];
+  const boardFactory: NonNullable<MockContinuityControl["boardFactory"]> = (_input, nowMs) => ({
+    v: 1,
+    at: 62,
+    asOf: nowMs,
+    since: 0,
+    attention: { items: [], nextCursor: null, at: 62 },
+    streams: { items: boardItems, nextCursor: null, at: 62 },
+    changes: { items: [], nextCursor: null, at: 62 },
+    dreams: { items: [], nextCursor: null, at: 62 },
+    health: { status: "ok", lastScan: nowMs, pending: 0, delayed: 0, unreadable: 0, reason: null },
+  });
+  const w = await setupWorld({ withContinuity: true, start: NOON, boardFactory });
+  const workstreamOccasions = () =>
+    w.host.db.client
+      .select()
+      .from(rinOccasions)
+      .all()
+      .filter((o) => o.key.startsWith("continuity-ws:"));
+  await eventually(() => workstreamOccasions().filter((o) => o.status === "open").length === 3);
+  await eventually(async () => {
+    const held = await w.owner.call(rinAttention, { status: "held", detail: "full" });
+    return (held.items ?? []).length === 3;
+  });
+
+  const unrelated = await w.owner.call(rinNotice, { key: "ops:keep", kind: "ops", text: "Unrelated notice" });
+  await eventually(() => w.told.length === 1);
+  const unrelatedHeld = await w.rin.call(rinAttend, {
+    subject: { kind: "occasion", occasion: unrelated.occasion! },
+    decision: "next-contact",
+    text: "Unrelated hold",
+  });
+  expect(unrelatedHeld.outcome).toBe("held");
+
+  let viewSeq = 0;
+  const emitView = async (streamId: string): Promise<void> => {
+    viewSeq += 1;
+    await w.emitContinuity("continuity.view.changed", {
+      v: 1,
+      eventId: `ev-view-${String(viewSeq)}`,
+      scopeId: "proj-a",
+      entityId: streamId,
+      rev: viewSeq + 1,
+      at: w.clock.now(),
+      correlationId: `corr-view-${String(viewSeq)}`,
+      causationId: null,
+      origin: "continuity",
+      data: { sections: ["streams", "changes"], streamId },
+    });
+  };
+
+  // A failed/partial overview read must leave every interruption and held item untouched.
+  w.continuity!.overviewError = new Error("partial read unavailable");
+  const callsBeforeFailed = w.continuity!.overviewCalls.length;
+  await emitView("ws-resume");
+  await eventually(() => w.continuity!.overviewCalls.length > callsBeforeFailed);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(workstreamOccasions().filter((o) => o.status === "open")).toHaveLength(3);
+  expect((await w.owner.call(rinAttention, { status: "held", detail: "full" })).items ?? []).toHaveLength(4);
+
+  // Partial board read has ws-resume present (resumed), ws-done verified done via get, and ws-other's get failing.
+  w.continuity!.overviewError = undefined;
+  boardItems = [{ ...initial[0]!, rev: 2, changedAt: NOON, delta: { text: "Resumed now", refs: ["ev-ws"] } }];
+  w.continuity!.workstreamGet = (input) => {
+    if (input.id === "ws-done") return { ...initial[1]!, state: "done", rev: 2, changedAt: NOON };
+    if (input.id === "ws-other") throw new Error("read failed");
+    throw new Error("NOT_FOUND");
+  };
+  const callsBeforeResume = w.continuity!.overviewCalls.length;
+  await emitView("ws-resume");
+  await eventually(() => w.continuity!.overviewCalls.length > callsBeforeResume);
+  await eventually(() => {
+    const all = workstreamOccasions();
+    return (
+      all.find((o) => o.key.endsWith("ws-resume"))?.status === "ended" &&
+      all.find((o) => o.key.endsWith("ws-done"))?.status === "ended"
+    );
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(workstreamOccasions().find((o) => o.key.endsWith("ws-other"))?.status).toBe("open");
+  const heldAfterPartial = await w.owner.call(rinAttention, { status: "held", detail: "full" });
+  expect(heldAfterPartial.items ?? []).toHaveLength(2);
+  const heldAfterPartialIds = (heldAfterPartial.items ?? []).map((item) => item.item);
+  expect(heldAfterPartialIds).toContain(unrelatedHeld.item!);
+  const heldAfterPartialOccasions = (heldAfterPartial.items ?? []).map((item) =>
+    item.subject?.kind === "occasion" ? item.subject.occasion : undefined,
+  );
+  expect(heldAfterPartialOccasions).toContain(
+    workstreamOccasions().find((o) => o.key.endsWith("ws-other"))?.occasion,
+  );
+
+  // Absent from an empty partial board but verified resumed via get -> closes the last workstream occasion.
+  boardItems = [];
+  w.continuity!.workstreamGet = (input) => {
+    if (input.id === "ws-other") return { ...initial[2]!, state: "active", rev: 2, changedAt: NOON };
+    throw new Error("NOT_FOUND");
+  };
+  const callsBeforeOther = w.continuity!.overviewCalls.length;
+  await emitView("ws-other");
+  await eventually(() => w.continuity!.overviewCalls.length > callsBeforeOther);
+  await eventually(() => workstreamOccasions().find((o) => o.key.endsWith("ws-other"))?.status === "ended");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const finalHeld = await w.owner.call(rinAttention, { status: "held", detail: "full" });
+  expect((finalHeld.items ?? []).map((item) => item.item)).toContain(unrelatedHeld.item!);
+  expect((finalHeld.items ?? []).filter((item) => item.item !== unrelatedHeld.item)).toHaveLength(0);
 });
 
 test("default next-contact holds Continuity signals quietly through quiet hours with zero agent turns and zero sends", async () => {
