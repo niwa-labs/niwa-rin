@@ -141,6 +141,7 @@ export interface BoardWorkstream {
   readonly state: string;
   readonly rev: number;
   readonly changedAt: number;
+  readonly delta?: { readonly text: string } | null;
   readonly sessionCount: number;
 }
 
@@ -317,6 +318,19 @@ function hostProxyOf(slot: HostSlot): Host {
     },
     scope: (...args: Parameters<Host["scope"]>): ReturnType<Host["scope"]> => liveHost().scope(...args),
   } as Host;
+}
+
+/** Bound on settle rounds: a host that never becomes quiet is a failure, not a spin. */
+const SETTLE_MAX_ROUNDS = 500;
+
+/** Consecutive quiet host rounds required before settle returns. */
+const SETTLE_QUIET_ROUNDS = 2;
+
+/** Yield one full microtask checkpoint without depending on wall-clock time. */
+function microtaskCheckpoint(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
 }
 
 export function hybridLiveEnabled(): boolean {
@@ -543,16 +557,44 @@ export class TimelineWorld {
   }
 
   async advance(ms: number): Promise<void> {
-    await this.clock.advance(Math.max(0, ms));
+    await this.advanceClock(Math.max(0, ms));
   }
 
-  /** Let queued host handlers and zero-delay clock work run. */
+  /** Advance the virtual clock and propagate any clock callback failure it recorded. */
+  private async advanceClock(ms: number): Promise<void> {
+    const before = this.clock.failures().length;
+    await this.clock.advance(ms);
+    const failures = this.clock.failures();
+    if (failures.length > before) throw failures[before]!;
+  }
+
+  /** Highest committed journal sequence, read through the host's public records surface. */
+  private async lastRecordSeq(): Promise<number> {
+    const records = await this.host.records.read();
+    const last = records.at(-1);
+    return last === undefined ? 0 : Number(last.seq);
+  }
+
+  /**
+   * Deterministic host flush: run zero-delay clock work, drain the microtask checkpoint, and wait
+   * until the committed journal sequence stops growing across consecutive host round trips.
+   */
   async settle(): Promise<void> {
-    await this.clock.advance(0).catch(() => undefined);
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 30);
-    });
-    await this.clock.advance(0).catch(() => undefined);
+    let previous = await this.lastRecordSeq();
+    let quiet = 0;
+    for (let round = 0; round < SETTLE_MAX_ROUNDS; round += 1) {
+      await microtaskCheckpoint();
+      await this.advanceClock(0);
+      const current = await this.lastRecordSeq();
+      if (current === previous) {
+        quiet += 1;
+        if (quiet >= SETTLE_QUIET_ROUNDS) return;
+      } else {
+        quiet = 0;
+        previous = current;
+      }
+    }
+    throw new Error(`the timeline host did not settle after ${String(SETTLE_MAX_ROUNDS)} rounds`);
   }
 
   // ---- Rin reads -------------------------------------------------------------------------------------
@@ -622,19 +664,19 @@ export class TimelineWorld {
     if (typeof this.controller.flushOutbox === "function") {
       await this.controller.flushOutbox();
     }
-    await this.clock.advance(0).catch(() => undefined);
+    await this.advanceClock(0);
     return result;
   }
 
   async continuityCycle(): Promise<void> {
     await this.reconcile();
-    await this.clock.advance(0).catch(() => undefined);
+    await this.advanceClock(0);
     await this.tick();
   }
 
   async pumpContinuity(cycles = 4): Promise<void> {
     for (let index = 0; index < cycles; index += 1) {
-      await this.clock.advance(6_000).catch(() => undefined);
+      await this.advanceClock(6_000);
       await this.reconcile();
       await this.tick();
     }
@@ -806,8 +848,9 @@ export class TimelineWorld {
    */
   async launchSwarmWithBoundCoordinator(
     goal: string,
+    role = "coder",
   ): Promise<{ readonly mission: string; readonly session: SessionStarted; readonly sessionId: string }> {
-    const session = await this.startCoordinatorSession("coder", "Coordinate the release smoke mission");
+    const session = await this.startCoordinatorSession(role, "Coordinate the release smoke mission");
     const mark = await this.sessionMarkOf(session.ref);
     const grant = await loadSwarmExternalGrant();
     // The launch grant is global (`m = "*"`), which the table's mission foreign key cannot hold;

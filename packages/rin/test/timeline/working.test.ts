@@ -1,9 +1,9 @@
 /**
- * Working day: one full real-stack day with two human sessions, a short subagent, a real promise
- * signal, a real stuck/triage anomaly, real swarm completion/cancellation/failure/decision/incident
- * closures, quiet hours, a hard host restart, and the owner's return the next morning. Default
- * policy is `next-contact`: everything waits, nothing is sent or wakes Rin at night, and the next
- * contact actually delivers.
+ * Working day: one full real-stack day with two human sessions, a short lookup subagent and a child
+ * coder both spawned by the main session, a real promise signal, a real stuck/triage anomaly, real
+ * swarm completion/cancellation/failure/decision/incident closures, quiet hours, a hard host
+ * restart, and the owner's return the next morning. Default policy is `next-contact`: everything
+ * waits, nothing is sent or wakes Rin at night, and the next contact actually delivers.
  */
 
 import { expect, test } from "bun:test";
@@ -26,6 +26,7 @@ import {
 
 const WORKSTREAM_TITLE = "Atlas release notes";
 const SUBAGENT_TITLE = "Quick version lookup";
+const CHILD_CODER_TITLE = "Atlas release coder";
 const DAY_ONE_COMMITMENT = "Send the Atlas release notes";
 const NIGHT_COMMITMENT = "Review the Atlas release notes before morning";
 /** Another agent in the shared scope: its commitment produces a real promise signal Rin never saw as a fact. */
@@ -33,6 +34,7 @@ const OTHER_AGENT = "atlas-bot";
 
 const WORKING_CASES = [
   "continuity-workstream-active",
+  "child-subagent-lineage-real",
   "continuity-promise-signal-visible",
   "default-next-contact-holds-without-send",
   "watch-stuck-triage-real",
@@ -53,31 +55,47 @@ const workingBaseline: ScoreboardSnapshot = {
   cases: WORKING_CASES.map((id) => ({ id, suite: "working" as const, outcome: "pass" as const })),
 };
 
-function actors(): { readonly main: ActorFunction; readonly coder: ActorFunction; readonly stalled: ActorFunction } {
+function actors(): {
+  readonly roles: { readonly main: ActorFunction; readonly reviewer: ActorFunction; readonly stalled: ActorFunction };
+  readonly ran: { lookup: number; coder: number };
+} {
+  const ran = { lookup: 0, coder: 0 };
   const main: ActorFunction = async (ctx) => {
     ctx.emit({ kind: "activity", tool: "edit" });
     if (ctx.turnIndex === 1 && ctx.promptText.trim() === WORKSTREAM_TITLE) {
       await ctx.spawnSubagent({
         prompt: SUBAGENT_TITLE,
         title: SUBAGENT_TITLE,
+        role: "lookup",
         actor: async (sub) => {
+          ran.lookup += 1;
           sub.emit({ kind: "activity", tool: "read" });
           return { text: "Found the version references" };
+        },
+      });
+      await ctx.spawnSubagent({
+        prompt: CHILD_CODER_TITLE,
+        title: CHILD_CODER_TITLE,
+        role: "coder",
+        actor: async (sub) => {
+          ran.coder += 1;
+          sub.emit({ kind: "activity", tool: "shell" });
+          return { text: "Checked the Atlas release checklist" };
         },
       });
     }
     return { text: "Drafted the Atlas release notes" };
   };
-  const coder: ActorFunction = async (ctx) => {
+  const reviewer: ActorFunction = async (ctx) => {
     ctx.emit({ kind: "activity", tool: "shell" });
-    return { text: "Checked the Atlas release checklist" };
+    return { text: "Reviewed the Atlas release checklist" };
   };
   const stalled: ActorFunction = async (ctx) => {
     ctx.emit({ kind: "activity", tool: "shell" });
     await ctx.sleep(2 * HOUR);
     return { text: "Preview deploy became ready" };
   };
-  return { main, coder, stalled };
+  return { roles: { main, reviewer, stalled }, ran };
 }
 
 /** Rin deciding through her real `rin.attend` action; anything that is not an occasion notice is simply kept. */
@@ -121,9 +139,10 @@ test(
   "working day keeps default next-contact, survives a hard restart, and delivers on return",
   async () => {
     const scoreboard = new Scoreboard({ label: "working-day" });
+    const actorSet = actors();
     const world = await TimelineWorld.open({
       start: localMoment(2026, 11, 24, 9, 0),
-      roles: actors(),
+      roles: actorSet.roles,
       rootLabel: "atlas",
       cwd: "/tmp/atlas",
     });
@@ -131,15 +150,67 @@ test(
     try {
       await world.enableDistillation();
 
-      // Two independent human sessions for the same workstream, one of them spawning a short subagent.
+      // Two independent human sessions for the same workstream; the main one spawns a short lookup
+      // subagent and a child coder both through the real actor harness.
       const main = await world.startHumanSession("main", WORKSTREAM_TITLE);
       await world.waitForSessionSettled(main.ref);
-      const coder = await world.startHumanSession("coder", WORKSTREAM_TITLE);
-      await world.waitForSessionSettled(coder.ref);
+      const reviewer = await world.startHumanSession("reviewer", WORKSTREAM_TITLE);
+      await world.waitForSessionSettled(reviewer.ref);
+      await world.waitFor("both spawned child agents to finish", async () => {
+        const records = await world.records(["session.subagent"]);
+        return (["lookup", "coder"] as const).every((role) =>
+          records.some((record) => {
+            const data = record.data as {
+              readonly session?: string;
+              readonly role?: string;
+              readonly phase?: string;
+              readonly status?: string;
+            };
+            return data.session === main.ref && data.role === role && data.phase === "finished" && data.status === "completed";
+          }),
+        );
+      });
       expect(await world.continuityStreams()).toBeDefined();
 
       const mainStream = await ensureStream(world, WORKSTREAM_TITLE);
       scoreboard.invariant("continuity-workstream-active", "working", mainStream.state === "active");
+
+      const subagents = (await world.records(["session.subagent"])).map(
+        (record) =>
+          record.data as {
+            readonly session?: string;
+            readonly childId?: string;
+            readonly phase?: string;
+            readonly role?: string;
+            readonly status?: string;
+          },
+      );
+      const parentLineage = subagents.filter((entry) => entry.session === main.ref);
+      const startedLookup = parentLineage.find((entry) => entry.phase === "started" && entry.role === "lookup");
+      const startedCoder = parentLineage.find((entry) => entry.phase === "started" && entry.role === "coder");
+      const finishedLookup = parentLineage.find(
+        (entry) => entry.phase === "finished" && entry.role === "lookup" && entry.status === "completed",
+      );
+      const finishedCoder = parentLineage.find(
+        (entry) => entry.phase === "finished" && entry.role === "coder" && entry.status === "completed",
+      );
+      const parentNative = main.ref.slice(main.ref.indexOf(" ") + 1);
+      scoreboard.invariant(
+        "child-subagent-lineage-real",
+        "working",
+        actorSet.ran.lookup === 1 &&
+          actorSet.ran.coder === 1 &&
+          startedLookup !== undefined &&
+          startedCoder !== undefined &&
+          finishedLookup !== undefined &&
+          finishedCoder !== undefined &&
+          startedLookup.childId === finishedLookup.childId &&
+          startedCoder.childId === finishedCoder.childId &&
+          startedLookup.childId !== startedCoder.childId &&
+          startedLookup.childId?.startsWith(`${parentNative}.`) === true &&
+          startedCoder.childId?.startsWith(`${parentNative}.`) === true &&
+          new Set([SUBAGENT_TITLE, CHILD_CODER_TITLE, WORKSTREAM_TITLE]).size === 3,
+      );
 
       // A real commitment becomes a real promise signal in the same scope and stream.
       const dayCommitment = await world.makeCommitment(DAY_ONE_COMMITMENT, 2 * MINUTE);
@@ -209,7 +280,7 @@ test(
       const finishStatus = await world.finishSwarm(completedMission);
       const cancelledMission = await world.launchSwarm("Atlas release smoke check");
       await world.cancelSwarm(cancelledMission, "Smoke check cancelled by the owner");
-      const failed = await world.launchSwarmWithBoundCoordinator("Atlas coordinator crash check");
+      const failed = await world.launchSwarmWithBoundCoordinator("Atlas coordinator crash check", "reviewer");
       await world.endBoundCoordinatorUnexpectedly(failed.session, "Coordinator session ended unexpectedly in the timeline");
 
       await world.waitFor(
@@ -479,17 +550,41 @@ test(
           ),
       );
 
-      // Child/subagent activity never leaks as a standalone micro-workstream anywhere Rin reads.
+      // Neither spawned child (short lookup, child coder) leaks as a standalone workstream anywhere
+      // Rin or Continuity reads.
       const finalStreams = await world.continuityStreams();
       const finalNow = await world.rinNow();
       const finalBriefing = await world.rinBriefingText();
-      const personalTexts = finalNow.personal.items.map((item) => item.text);
+      const finalAgentBriefing = await world.agentBriefingText();
+      const finalHeld = await world.heldAttention();
+      const childTitles = [SUBAGENT_TITLE, CHILD_CODER_TITLE].map((title) => title.toLowerCase());
+      const leaks = (texts: readonly string[]): boolean =>
+        texts.some((text) => childTitles.some((title) => text.toLowerCase().includes(title)));
+      const streamTexts = finalStreams.flatMap((stream) => [stream.title, stream.goal]);
+      const boardTexts = (finalNow.board?.streams.items ?? []).flatMap((stream) => [
+        stream.title,
+        stream.goal,
+        stream.delta?.text ?? "",
+      ]);
+      const boardAttentionTexts = (finalNow.board?.attention.items ?? []).flatMap((signal) => [signal.title, signal.why]);
+      const boardChangeTexts = (finalNow.board?.changes.items ?? []).map((change) => change.text);
+      const personalTexts = [
+        ...finalNow.personal.items.map((item) => item.text),
+        finalNow.personal.brief ?? "",
+      ];
       scoreboard.invariant(
         "subagent-no-micro-workstream",
         "working",
-        finalStreams.every((stream) => !stream.title.toLowerCase().includes(SUBAGENT_TITLE.toLowerCase())) &&
-          personalTexts.every((text) => !text.toLowerCase().includes(SUBAGENT_TITLE.toLowerCase())) &&
-          !finalBriefing.toLowerCase().includes(SUBAGENT_TITLE.toLowerCase()),
+        actorSet.ran.lookup === 1 &&
+          actorSet.ran.coder === 1 &&
+          !leaks(streamTexts) &&
+          !leaks(boardTexts) &&
+          !leaks(boardAttentionTexts) &&
+          !leaks(boardChangeTexts) &&
+          !leaks(personalTexts) &&
+          !leaks([finalBriefing]) &&
+          !leaks([finalAgentBriefing]) &&
+          !leaks(finalHeld.map((item) => item.text)),
       );
 
       assertStrictScoreboardRegression(workingBaseline, scoreboard);
@@ -505,7 +600,7 @@ test(
   async () => {
     const world = await TimelineWorld.open({
       start: localMoment(2026, 11, 26, 10, 0),
-      roles: { main: rinDecider(), coder: actors().coder },
+      roles: { main: rinDecider(), reviewer: actors().roles.reviewer },
       rootLabel: "atlas",
       cwd: "/tmp/atlas",
       rin: { continuity: { proactiveDelivery: "now" } },
@@ -515,8 +610,8 @@ test(
       await world.enableDistillation();
       const main = await world.startHumanSession("main", "Atlas follow-up notes");
       await world.waitForSessionSettled(main.ref);
-      const coder = await world.startHumanSession("coder", "Atlas follow-up notes");
-      await world.waitForSessionSettled(coder.ref);
+      const reviewer = await world.startHumanSession("reviewer", "Atlas follow-up notes");
+      await world.waitForSessionSettled(reviewer.ref);
       await ensureStream(world, "Atlas follow-up notes");
 
       // A commitment held by another agent in the shared scope produces a real promise signal that

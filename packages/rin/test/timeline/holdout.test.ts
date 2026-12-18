@@ -25,11 +25,13 @@ import {
 const WORKSTREAM_TITLE = "Harbor migration plan";
 const NEW_WORKSTREAM_TITLE = "Harbor rollback notes";
 const SUBAGENT_TITLE = "Legacy flag inspection";
+const CHILD_CODER_TITLE = "Harbor migration coder";
 const DAY_COMMITMENT = "Publish the Harbor migration checklist";
 const NIGHT_COMMITMENT = "Send the Harbor migration checklist to the reviewers";
 
 const HOLDOUT_CASES = [
   "continuity-workstream-active",
+  "child-subagent-lineage-real",
   "continuity-promise-signal-visible",
   "default-next-contact-holds-without-send",
   "watch-stuck-triage-real",
@@ -51,22 +53,38 @@ const holdoutBaseline: ScoreboardSnapshot = {
   cases: HOLDOUT_CASES.map((id) => ({ id, suite: "holdout" as const, outcome: "pass" as const })),
 };
 
-function actors(): { readonly main: ActorFunction; readonly coder: ActorFunction; readonly stalled: ActorFunction } {
+function actors(): {
+  readonly roles: { readonly main: ActorFunction; readonly reviewer: ActorFunction; readonly stalled: ActorFunction };
+  readonly ran: { lookup: number; coder: number };
+} {
+  const ran = { lookup: 0, coder: 0 };
   const main: ActorFunction = async (ctx) => {
     ctx.emit({ kind: "activity", tool: "read" });
     if (ctx.turnIndex === 1 && ctx.promptText.trim() === WORKSTREAM_TITLE) {
       await ctx.spawnSubagent({
         prompt: SUBAGENT_TITLE,
         title: SUBAGENT_TITLE,
+        role: "lookup",
         actor: async (sub) => {
+          ran.lookup += 1;
           sub.emit({ kind: "activity", tool: "read" });
           return { text: "Listed the legacy feature flags" };
+        },
+      });
+      await ctx.spawnSubagent({
+        prompt: CHILD_CODER_TITLE,
+        title: CHILD_CODER_TITLE,
+        role: "coder",
+        actor: async (sub) => {
+          ran.coder += 1;
+          sub.emit({ kind: "activity", tool: "edit" });
+          return { text: "Checked the Harbor migration checklist" };
         },
       });
     }
     return { text: "Outlined the Harbor migration plan" };
   };
-  const coder: ActorFunction = async (ctx) => {
+  const reviewer: ActorFunction = async (ctx) => {
     ctx.emit({ kind: "activity", tool: "edit" });
     return { text: "Drafted the Harbor migration checklist" };
   };
@@ -75,7 +93,7 @@ function actors(): { readonly main: ActorFunction; readonly coder: ActorFunction
     await ctx.sleep(Math.round(1.5 * HOUR));
     return { text: "Harbor migration approval arrived" };
   };
-  return { main, coder, stalled };
+  return { roles: { main, reviewer, stalled }, ran };
 }
 
 async function ensureStream(world: TimelineWorld, title: string) {
@@ -102,9 +120,10 @@ test(
   "holdout day stays independent, keeps night silent, marks interruptions, and keeps new work active",
   async () => {
     const scoreboard = new Scoreboard({ label: "holdout-day" });
+    const actorSet = actors();
     const world = await TimelineWorld.open({
       start: localMoment(2026, 12, 3, 8, 40),
-      roles: actors(),
+      roles: actorSet.roles,
       rootLabel: "harbor",
       cwd: "/tmp/harbor",
     });
@@ -112,14 +131,66 @@ test(
     try {
       await world.enableDistillation();
 
-      // Main session first, then a child coder session for the same workstream.
+      // Main session first, with a short lookup subagent and a child coder spawned through the real
+      // actor harness, then an independent human session for the same workstream.
       const main = await world.startHumanSession("main", WORKSTREAM_TITLE);
       await world.waitForSessionSettled(main.ref);
-      const coder = await world.startHumanSession("coder", WORKSTREAM_TITLE);
-      await world.waitForSessionSettled(coder.ref);
+      const reviewer = await world.startHumanSession("reviewer", WORKSTREAM_TITLE);
+      await world.waitForSessionSettled(reviewer.ref);
+      await world.waitFor("both spawned child agents to finish on the holdout day", async () => {
+        const records = await world.records(["session.subagent"]);
+        return (["lookup", "coder"] as const).every((role) =>
+          records.some((record) => {
+            const data = record.data as {
+              readonly session?: string;
+              readonly role?: string;
+              readonly phase?: string;
+              readonly status?: string;
+            };
+            return data.session === main.ref && data.role === role && data.phase === "finished" && data.status === "completed";
+          }),
+        );
+      });
 
       const mainStream = await ensureStream(world, WORKSTREAM_TITLE);
       scoreboard.invariant("continuity-workstream-active", "holdout", mainStream.state === "active");
+
+      const subagents = (await world.records(["session.subagent"])).map(
+        (record) =>
+          record.data as {
+            readonly session?: string;
+            readonly childId?: string;
+            readonly phase?: string;
+            readonly role?: string;
+            readonly status?: string;
+          },
+      );
+      const parentLineage = subagents.filter((entry) => entry.session === main.ref);
+      const startedLookup = parentLineage.find((entry) => entry.phase === "started" && entry.role === "lookup");
+      const startedCoder = parentLineage.find((entry) => entry.phase === "started" && entry.role === "coder");
+      const finishedLookup = parentLineage.find(
+        (entry) => entry.phase === "finished" && entry.role === "lookup" && entry.status === "completed",
+      );
+      const finishedCoder = parentLineage.find(
+        (entry) => entry.phase === "finished" && entry.role === "coder" && entry.status === "completed",
+      );
+      const parentNative = main.ref.slice(main.ref.indexOf(" ") + 1);
+      scoreboard.invariant(
+        "child-subagent-lineage-real",
+        "holdout",
+        actorSet.ran.lookup === 1 &&
+          actorSet.ran.coder === 1 &&
+          startedLookup !== undefined &&
+          startedCoder !== undefined &&
+          finishedLookup !== undefined &&
+          finishedCoder !== undefined &&
+          startedLookup.childId === finishedLookup.childId &&
+          startedCoder.childId === finishedCoder.childId &&
+          startedLookup.childId !== startedCoder.childId &&
+          startedLookup.childId?.startsWith(`${parentNative}.`) === true &&
+          startedCoder.childId?.startsWith(`${parentNative}.`) === true &&
+          new Set([SUBAGENT_TITLE, CHILD_CODER_TITLE, WORKSTREAM_TITLE]).size === 3,
+      );
 
       // Swarm completion arrives before the first promise signal on this day.
       const completedMission = await world.launchSwarm("Complete the Harbor migration plan");
@@ -189,7 +260,7 @@ test(
       // and monitor-incident attention on a separate active mission.
       const cancelledMission = await world.launchSwarm("Harbor migration smoke check");
       await world.cancelSwarm(cancelledMission, "Harbor smoke check cancelled by the owner");
-      const failed = await world.launchSwarmWithBoundCoordinator("Harbor coordinator crash check");
+      const failed = await world.launchSwarmWithBoundCoordinator("Harbor coordinator crash check", "reviewer");
       await world.endBoundCoordinatorUnexpectedly(failed.session, "Harbor coordinator session ended unexpectedly");
 
       const decisionMission = await world.launchSwarm("Harbor release decision check");
@@ -455,7 +526,7 @@ test(
       );
 
       // New work started after the restart is active, not interrupted, in both briefing and personal items.
-      const fresh = await world.startHumanSession("coder", NEW_WORKSTREAM_TITLE);
+      const fresh = await world.startHumanSession("reviewer", NEW_WORKSTREAM_TITLE);
       await world.waitForSessionSettled(fresh.ref);
       const freshStream = await ensureStream(world, NEW_WORKSTREAM_TITLE);
       await world.waitFor(
@@ -489,16 +560,41 @@ test(
           /interrupted workstream/i.test(nowWithFresh.personal.brief ?? ""),
       );
 
-      // Subagent activity did not become a workstream or a personal/briefing item.
+      // Neither spawned child (short lookup, child coder) became a standalone workstream or a
+      // personal/briefing/held item.
       const finalStreams = await world.continuityStreams();
       const finalNow = await world.rinNow();
       const finalBriefing = await world.rinBriefingText();
+      const finalAgentBriefing = await world.agentBriefingText();
+      const finalHeld = await world.heldAttention();
+      const childTitles = [SUBAGENT_TITLE, CHILD_CODER_TITLE].map((title) => title.toLowerCase());
+      const leaks = (texts: readonly string[]): boolean =>
+        texts.some((text) => childTitles.some((title) => text.toLowerCase().includes(title)));
+      const streamTexts = finalStreams.flatMap((stream) => [stream.title, stream.goal]);
+      const boardTexts = (finalNow.board?.streams.items ?? []).flatMap((stream) => [
+        stream.title,
+        stream.goal,
+        stream.delta?.text ?? "",
+      ]);
+      const boardAttentionTexts = (finalNow.board?.attention.items ?? []).flatMap((signal) => [signal.title, signal.why]);
+      const boardChangeTexts = (finalNow.board?.changes.items ?? []).map((change) => change.text);
+      const personalTexts = [
+        ...finalNow.personal.items.map((item) => item.text),
+        finalNow.personal.brief ?? "",
+      ];
       scoreboard.invariant(
         "subagent-no-micro-workstream",
         "holdout",
-        finalStreams.every((stream) => !stream.title.toLowerCase().includes(SUBAGENT_TITLE.toLowerCase())) &&
-          finalNow.personal.items.every((item) => !item.text.toLowerCase().includes(SUBAGENT_TITLE.toLowerCase())) &&
-          !finalBriefing.toLowerCase().includes(SUBAGENT_TITLE.toLowerCase()),
+        actorSet.ran.lookup === 1 &&
+          actorSet.ran.coder === 1 &&
+          !leaks(streamTexts) &&
+          !leaks(boardTexts) &&
+          !leaks(boardAttentionTexts) &&
+          !leaks(boardChangeTexts) &&
+          !leaks(personalTexts) &&
+          !leaks([finalBriefing]) &&
+          !leaks([finalAgentBriefing]) &&
+          !leaks(finalHeld.map((item) => item.text)),
       );
 
       assertStrictScoreboardRegression(holdoutBaseline, scoreboard);
