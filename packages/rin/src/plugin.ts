@@ -78,6 +78,7 @@ import type { Ceiling, QuietHours } from "./attention.ts";
 import { caseKey, installCases, isCaseKey } from "./cases.ts";
 import { installContinuityAdapter, writeContinuityNoteIfUndecided } from "./continuity.ts";
 import type { RinContinuityOptions } from "./continuity.ts";
+import { installOptionalEventBridge, isOptionalEventKey } from "./events.ts";
 import { DEFAULT_RULE_AFTER, charterText, correctionView, formatRule } from "./charter.ts";
 import type { Correction } from "./charter.ts";
 import { RIN_AGENT, rinDefinition } from "./character.ts";
@@ -209,7 +210,7 @@ import {
   rinSelfHistory,
   rinSelfInstall,
 } from "./records.ts";
-import type { AttentionItem, Contact, NoteChange, OccasionItem, RuleId, SelfEditEntry, Subject, Topic } from "./records.ts";
+import type { AttentionItem, Contact, ItemId, NoteChange, OccasionItem, RuleId, SelfEditEntry, Subject, Topic } from "./records.ts";
 
 /** What the Rin plugin is made with. */
 export interface RinOptions {
@@ -238,7 +239,7 @@ export interface RinOptions {
   readonly say?: string;
   /** How many corrections about one thing, not covered by a rule, ask her for one. Default: two. */
   readonly ruleAfter?: number;
-  /** Optional Continuity consumer adapter settings (proactiveDelivery defaults to false; overviewTimeoutMs defaults to 200). */
+  /** Optional Continuity consumer adapter settings (proactiveDelivery defaults to "next-contact"; overviewTimeoutMs defaults to 200). */
   readonly continuity?: RinContinuityOptions;
 }
 
@@ -658,15 +659,27 @@ export function rinPlugin(options: RinOptions): Plugin {
 
     // The clock of the host, once it serves.
     let clock: (() => number) | undefined;
+    let hostClock:
+      | {
+          readonly now: () => number;
+          readonly schedule: (at: number, fn: () => void | Promise<void>) => () => void;
+        }
+      | undefined;
     api.service((ctx) => {
       clock = () => ctx.now();
+      hostClock = { now: () => ctx.now(), schedule: (at, fn) => ctx.schedule(at, fn) };
       return () => {
         clock = undefined;
+        hostClock = undefined;
       };
     });
     const now = (): number => {
       if (clock === undefined) throw new Error("rin: the host is not serving");
       return clock();
+    };
+    const schedule = (at: number, fn: () => void | Promise<void>): (() => void) => {
+      if (hostClock === undefined) throw new Error("rin: the host is not serving");
+      return hostClock.schedule(at, fn);
     };
 
     /** Who a caller is to Rin: she, the owner, or anybody else. */
@@ -836,28 +849,78 @@ export function rinPlugin(options: RinOptions): Plugin {
       },
     });
 
+    const noticeFromService = (
+      input: { key: string; kind: string; text: string; ends?: boolean },
+      from: TurnAuthor,
+      seed: string,
+    ) =>
+      api.db.transaction((tx) => {
+        const planned = planNotice(tx.client, input, from, seed);
+        planned.write?.((type, data) => tx.emit(type, data), tx.client);
+        return planned.result;
+      });
+
+    const recordNoteFromHandler = async (ctx: HandlerContext, occasion: OccasionId): Promise<void> => {
+      await ctx.call(rinInternalAttention, { kind: "note", occasion });
+    };
+    const recordNoteFromService = (occasion: OccasionId): void => {
+      api.db.transaction((tx) => {
+        writeContinuityNoteIfUndecided(tx, occasion);
+      });
+    };
+    const queueHeldFromHandler = async (ctx: HandlerContext, occasion: OccasionId, text: string): Promise<void> => {
+      const item = idOf("att", `hold:${occasion}`) as ItemId;
+      const existing = getAttentionItem(api.db.client, item);
+      if (existing !== undefined && existing.status !== "held") return;
+      await ctx.call(rinInternalAttention, {
+        kind: "held",
+        data: {
+          item,
+          subject: { kind: "occasion", occasion },
+          text,
+          until: "contact",
+          why: "next-contact",
+        },
+      });
+    };
+    const queueHeldFromService = (occasion: OccasionId, text: string): void => {
+      api.db.transaction((tx) => {
+        const item = idOf("att", `hold:${occasion}`) as ItemId;
+        const existing = getAttentionItem(tx.client, item);
+        if (existing !== undefined && existing.status !== "held") return;
+        const data = {
+          item,
+          subject: { kind: "occasion" as const, occasion },
+          text,
+          until: "contact" as const,
+          why: "next-contact" as const,
+        };
+        const rec = tx.emit(AttentionHeld, data);
+        writeAttentionHeld(tx.client, data, rec);
+      });
+    };
+
     const continuity = installContinuityAdapter(api, {
       ...(options.continuity === undefined ? {} : { options: options.continuity }),
       quiet,
       now,
+      schedule,
       whoIs,
       journal,
       cases,
       noticeFromHandler: notice,
-      noticeFromService: (input, from, seed) =>
-        api.db.transaction((tx) => {
-          const planned = planNotice(tx.client, input, from, seed);
-          planned.write?.((type, data) => tx.emit(type, data), tx.client);
-          return planned.result;
-        }),
-      recordNoteFromHandler: async (ctx, occasion) => {
-        await ctx.call(rinInternalAttention, { kind: "note", occasion });
-      },
-      recordNoteFromService: (occasion) => {
-        api.db.transaction((tx) => {
-          writeContinuityNoteIfUndecided(tx, occasion);
-        });
-      },
+      noticeFromService,
+      recordNoteFromHandler,
+      recordNoteFromService,
+      queueHeldFromHandler,
+      queueHeldFromService,
+    });
+
+    installOptionalEventBridge(api, {
+      noticeFromHandler: notice,
+      recordNoteFromHandler,
+      queueHeldFromHandler,
+      deliveryMode: () => continuity.deliveryMode,
     });
 
     const caseStillOpen = (subject: Subject): boolean => {
@@ -870,7 +933,8 @@ export function rinPlugin(options: RinOptions): Plugin {
     // not whoever noticed it: telling an agent is no right of theirs.
     api.on(OccasionOpened, { concurrency: { by: (data) => data.key } }, async (data, ctx, stored) => {
       if (!cases.hasOpenOccasion(data.key)) return;
-      if (isContinuityKey(data.key) && (!continuity.proactiveDelivery || !continuity.isDeliveryAllowed(data.key))) return;
+      if (isOptionalEventKey(data.key) && continuity.deliveryMode !== "now") return;
+      if (isContinuityKey(data.key) && !continuity.isDeliveryAllowed(data.key)) return;
       const occurrence = { key: data.key, occasion: data.occasion };
       const existing = getOccasion(api.db.client, data.occasion);
       const text = existing?.claimedText ?? [
@@ -1013,14 +1077,23 @@ export function rinPlugin(options: RinOptions): Plugin {
               if (!known(tx.client, input.subject)) throw new RinRefusal("unknown", "there is no such occasion that holds, or turn of hers");
               if (input.subject.kind === "occasion") {
                 const occ = getOccasion(tx.client, input.subject.occasion);
-                if (occ !== undefined && isContinuityKey(occ.key)) {
-                  if (input.decision === "insist") {
+                if (occ !== undefined && isOptionalEventKey(occ.key)) {
+                  if (isContinuityKey(occ.key) && input.decision === "insist") {
                     throw new RinRefusal("insist", "Continuity signals never generate insist decisions");
                   }
-                  if (!continuity.proactiveDelivery && (input.decision === "next-contact" || input.decision === "now")) {
+                  if (
+                    continuity.deliveryMode === "off" &&
+                    (input.decision === "next-contact" || input.decision === "now")
+                  ) {
                     throw new RinRefusal(
                       "unreachable",
                       "Proactive delivery for Continuity signals is disabled; keep as silent or note",
+                    );
+                  }
+                  if (continuity.deliveryMode === "next-contact" && input.decision === "now") {
+                    throw new RinRefusal(
+                      "unreachable",
+                      "Proactive delivery for Continuity signals is disabled; use next-contact or keep as note",
                     );
                   }
                 }

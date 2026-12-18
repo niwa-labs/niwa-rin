@@ -127,25 +127,7 @@ function makeBoard(
     asOf: nowMs + 7,
     since: input.since ?? 0,
     attention: { items: visibleSignals, nextCursor: null, at: 42 },
-    streams: {
-      items: [
-        {
-          id: "ws-acp",
-          scope: input.scope ?? "proj-a",
-          title: "Ncode ACP integration",
-          goal: "Finish local ACP transport verification",
-          state: "active",
-          rev: 1,
-          changedAt: nowMs - 1000,
-          delta: { text: "Smoke test passed on local/stable", refs: ["ev-1"] },
-          openLoops: 1,
-          sessionCount: 2,
-          disputed: false,
-        },
-      ],
-      nextCursor: null,
-      at: 42,
-    },
+    streams: { items: [], nextCursor: null, at: 42 },
     changes: { items: [], nextCursor: null, at: 42 },
     dreams: { items: [], nextCursor: null, at: 42 },
     health: { status: "ok", lastScan: nowMs, pending: 0, delayed: 0, unreadable: 0, reason: null },
@@ -165,7 +147,9 @@ function mockContinuityPlugin(control: MockContinuityControl, clock: TestClock):
         run: async (input, ctx) => {
           control.overviewCalls.push({ input, caller: ctx.caller });
           if (control.overviewDelayMs > 0) {
-            await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, control.overviewDelayMs));
+            await new Promise<void>((resolveDelay) => {
+              clock.schedule(clock.now() + control.overviewDelayMs, () => resolveDelay());
+            });
           }
           if (control.overviewError !== undefined) throw control.overviewError;
           return makeBoard(control, input, clock.now());
@@ -246,6 +230,7 @@ async function setupWorld(opts: {
   start?: number;
   rinOptions?: Partial<RinOptions>;
   prepareHome?: (path: string) => Promise<void>;
+  boardFactory?: MockContinuityControl["boardFactory"];
 } = {}): Promise<TestWorld> {
   const home = await tempHome();
   await opts.prepareHome?.(home.path);
@@ -257,7 +242,13 @@ async function setupWorld(opts: {
   const told: string[] = [];
   const sent: string[] = [];
   const continuityControl: MockContinuityControl | undefined = opts.withContinuity
-    ? { signals: new Map(), overviewCalls: [], signalGetCalls: [], overviewDelayMs: 0 }
+    ? {
+        signals: new Map(),
+        overviewCalls: [],
+        signalGetCalls: [],
+        overviewDelayMs: 0,
+        ...(opts.boardFactory === undefined ? {} : { boardFactory: opts.boardFactory }),
+      }
     : undefined;
 
   const plugins: Plugin[] = [
@@ -534,14 +525,16 @@ test("rin.now enforces bounded timeout budget and never leaks raw internal error
 
   // Slow continuity.overview exceeds 60ms budget -> personal-only cleanly.
   w.continuity!.overviewDelayMs = 250;
-  const t0 = Date.now();
-  const timedOut = await w.owner.call(rinNow, {});
-  const elapsed = Date.now() - t0;
+  const callsBeforeTimeout = w.continuity!.overviewCalls.length;
+  const pending = w.owner.call(rinNow, {});
+  await eventually(() => w.continuity!.overviewCalls.length > callsBeforeTimeout);
+  // The timeout runs on the injected host clock: advancing virtual time fires it deterministically.
+  await w.clock.advance(60);
+  const timedOut = await pending;
   expect(timedOut.availability).toBe("personal-only");
   if (timedOut.availability !== "personal-only") throw new Error("expected personal-only");
   expect(timedOut.board).toBeNull();
   expect(timedOut.reason).toBe("Continuity overview timed out");
-  expect(elapsed).toBeLessThan(220);
 
   // Internal failure with sensitive text -> generic safe non-leaking reason.
   w.continuity!.overviewDelayMs = 0;
@@ -554,7 +547,7 @@ test("rin.now enforces bounded timeout budget and never leaks raw internal error
   expect(failed.reason).not.toContain("SQLITE_BUSY");
 });
 
-test("continuity.signal.changed is idempotent for same (id, rev), caps MVP at note, and clears only matching occasion", async () => {
+test("continuity.signal.changed is idempotent for same (id, rev), queues next-contact held by default, and clears only matching occasion", async () => {
   const w = await setupWorld({ withContinuity: true });
 
   // Open an unrelated Rin occasion and hold an attention item on it.
@@ -591,26 +584,41 @@ test("continuity.signal.changed is idempotent for same (id, rev), caps MVP at no
   expect(parseContinuityOccasionKey(expectedKey)).toEqual({ scopeId: "proj-a", signalId: "sig-ret-1" });
 
   await eventually(() =>
-    w.host.db.client.select().from(rinOccasions).all().some((o) => o.key === expectedKey && o.decision === "note"),
+    w.host.db.client.select().from(rinOccasions).all().some((o) => o.key === expectedKey && o.status === "open"),
   );
-  // Wait briefly to confirm duplicate event settles without incrementing count or notifying Rin.
+  // Wait for the queued held attention item and confirm duplicate event settles without incrementing count.
   await eventually(() => w.continuity!.signalGetCalls.length >= 2);
+  const occ = w.host.db.client.select().from(rinOccasions).all().find((o) => o.key === expectedKey);
+  expect(occ).toBeDefined();
+  await eventually(async () => {
+    const held = await w.owner.call(rinAttention, { status: "held", detail: "full" });
+    return (
+      held.items?.some(
+        (item) =>
+          item.subject?.kind === "occasion" &&
+          item.subject?.occasion === occ!.occasion &&
+          item.why === "next-contact" &&
+          item.until === "contact",
+      ) ?? false
+    );
+  });
 
   const continuityOccasions = w.host.db.client.select().from(rinOccasions).all().filter((o) => o.key === expectedKey);
   expect(continuityOccasions).toHaveLength(1);
   expect(continuityOccasions[0]?.count).toBe(1);
   expect(continuityOccasions[0]?.status).toBe("open");
-  expect(continuityOccasions[0]?.decision).toBe("note");
+  expect(continuityOccasions[0]?.decision).toBeNull();
 
-  // MVP default: zero unsolicited agent turns for continuity signal, zero telegram.send pushes.
+  // Default next-contact: zero unsolicited agent turns for continuity signal, zero telegram.send pushes.
   expect(w.told).toHaveLength(1); // Only the unrelated ops:deploy occasion earlier.
   expect(w.sent).toEqual([]);
 
-  // Even direct rin.attend attempts with now/next-contact/insist are refused when proactiveDelivery is false.
+  // Direct now/insist remain refused under default next-contact; explicit next-contact is allowed and stays held.
   const occSubject = { kind: "occasion", occasion: continuityOccasions[0]!.occasion } as const;
   await expect(w.rin.call(rinAttend, { subject: occSubject, decision: "now", text: "Push" })).rejects.toThrow("Proactive delivery");
-  await expect(w.rin.call(rinAttend, { subject: occSubject, decision: "next-contact", text: "Hold" })).rejects.toThrow("Proactive delivery");
   await expect(w.rin.call(rinAttend, { subject: occSubject, decision: "insist", text: "Insist" })).rejects.toThrow("never generate insist");
+  const heldAgain = await w.rin.call(rinAttend, { subject: occSubject, decision: "next-contact", text: "Hold until contact" });
+  expect(heldAgain.outcome).toBe("held");
   expect(w.sent).toEqual([]);
 
   // Verify cleared, snoozed, and closed each end ONLY the matching continuity occasion, leaving ops:deploy untouched.
@@ -939,6 +947,192 @@ test("rin.briefing appends a bounded ~700-token Continuity summary when relevant
 
   // Clients cannot forge `rin.now.changed` directly (`providerOnly: "rin"`).
   await expect(w.owner.emit(RinNowChanged, { rev: 999 })).rejects.toThrow();
+});
+
+test("restart summaries surface active and interrupted workstreams in rin.now and rin.briefing while filtering child fragments and scopes", async () => {
+  const w = await setupWorld({ withContinuity: true, start: NOON });
+  const workstream = (overrides: {
+    id: string;
+    scope: string;
+    title: string;
+    changedAt: number;
+    state?: "active" | "waiting" | "provisional";
+  }) => ({
+    id: overrides.id,
+    scope: overrides.scope,
+    title: overrides.title,
+    goal: `Goal for ${overrides.title}`,
+    state: overrides.state ?? ("active" as const),
+    rev: 1,
+    changedAt: overrides.changedAt,
+    delta: { text: `Latest delta for ${overrides.title}`, refs: ["ev-ws"] },
+    openLoops: 1,
+    sessionCount: 1,
+    disputed: false,
+  });
+  w.continuity!.boardFactory = (_input, nowMs) => ({
+    v: 1,
+    at: 60,
+    asOf: nowMs,
+    since: 0,
+    attention: { items: [], nextCursor: null, at: 60 },
+    streams: {
+      items: [
+        workstream({ id: "ws-live", scope: "proj-a", title: "Live refactor", changedAt: NOON }),
+        workstream({ id: "ws-old", scope: "proj-a", title: "Interrupted migration", changedAt: NOON - 60_000 }),
+        workstream({ id: "ws-sub-1", scope: "proj-a", title: "subagent audit fragment", changedAt: NOON - 30_000 }),
+        workstream({ id: "ws-other", scope: "proj-b", title: "Other scope work", changedAt: NOON - 20_000 }),
+      ],
+      nextCursor: null,
+      at: 60,
+    },
+    changes: { items: [], nextCursor: null, at: 60 },
+    dreams: { items: [], nextCursor: null, at: 60 },
+    health: { status: "ok", lastScan: nowMs, pending: 0, delayed: 0, unreadable: 0, reason: null },
+  });
+
+  const scopedNow = await w.owner.call(rinNow, { scope: "proj-a", limit: 10 });
+  expect(scopedNow.availability).toBe("ready");
+  const workItems = scopedNow.personal.items.filter((item) => item.kind === "workstream");
+  expect(workItems.map((item) => item.id)).toEqual(["ws-old", "ws-live"]);
+  expect(workItems[0]?.text).toContain("Interrupted workstream: Interrupted migration");
+  expect(workItems[1]?.text).toContain("Workstream: Live refactor");
+  expect(workItems[0]?.signalId).toBeNull();
+  expect(scopedNow.personal.brief).toBe("1 interrupted workstream and 1 active workstream.");
+
+  const briefing = await w.owner.call(rinBriefing, { agent: "rin" });
+  expect(briefing.text).toContain("Interrupted Continuity workstreams:");
+  expect(briefing.text).toContain("Interrupted migration [interrupted, active]");
+  expect(briefing.text).toContain("Active Continuity workstreams:");
+  expect(briefing.text).toContain("Live refactor [active]");
+  expect(briefing.text).not.toContain("subagent audit fragment");
+});
+
+test("same-clock restart surfaces a previously active stream once and resumed work is not interrupted", async () => {
+  const boardFactory: NonNullable<MockContinuityControl["boardFactory"]> = (_input, nowMs) => ({
+    v: 1,
+    at: 61,
+    asOf: nowMs,
+    since: 0,
+    attention: { items: [], nextCursor: null, at: 61 },
+    streams: {
+      items: [
+        {
+          id: "ws-persist",
+          scope: "proj-a",
+          title: "Persisted workstream",
+          goal: "Finish the migration",
+          state: "active",
+          rev: 1,
+          changedAt: NOON,
+          delta: { text: "Stopped mid-step", refs: ["ev-ws"] },
+          openLoops: 1,
+          sessionCount: 1,
+          disputed: false,
+        },
+      ],
+      nextCursor: null,
+      at: 61,
+    },
+    changes: { items: [], nextCursor: null, at: 61 },
+    dreams: { items: [], nextCursor: null, at: 61 },
+    health: { status: "ok", lastScan: nowMs, pending: 0, delayed: 0, unreadable: 0, reason: null },
+  });
+  const first = await setupWorld({ withContinuity: true, start: NOON, boardFactory });
+  await eventually(() =>
+    first.host.db.client
+      .select()
+      .from(rinOccasions)
+      .all()
+      .some((o) => o.key.includes("ws-persist") && o.status === "open"),
+  );
+  await eventually(async () => {
+    const held = await first.owner.call(rinAttention, { status: "held", detail: "full" });
+    return held.items?.some((item) => item.text.includes("Persisted workstream")) ?? false;
+  });
+  const firstNow = await first.owner.call(rinNow, { scope: "proj-a" });
+  const persistedItem = firstNow.personal.items.find((item) => item.kind === "workstream");
+  expect(persistedItem?.text).toContain("Interrupted workstream: Persisted workstream");
+
+  const snapshot = first.home;
+  await first.host.close();
+  const second = await setupWorld({
+    withContinuity: true,
+    start: NOON,
+    boardFactory,
+    prepareHome: async (dest) => {
+      await cp(snapshot, dest, { recursive: true });
+    },
+  });
+  await eventually(() => second.continuity!.overviewCalls.length > 0);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const workstreamOccasions = second.host.db.client
+    .select()
+    .from(rinOccasions)
+    .all()
+    .filter((o) => o.key.includes("ws-persist"));
+  expect(workstreamOccasions).toHaveLength(1);
+  expect(workstreamOccasions[0]?.count).toBe(1);
+  const heldAfterRestart = await second.owner.call(rinAttention, { status: "held", detail: "full" });
+  expect((heldAfterRestart.items ?? []).filter((item) => item.text.includes("Persisted workstream"))).toHaveLength(1);
+
+  // A stream resumed/updated at the same clock reading is no longer marked interrupted.
+  const resumedFactory: NonNullable<MockContinuityControl["boardFactory"]> = (input, nowMs) => {
+    const base = boardFactory(input, nowMs);
+    return {
+      ...base,
+      streams: {
+        ...base.streams,
+        items: base.streams.items.map((ws) => ({ ...ws, rev: 2, changedAt: NOON })),
+      },
+    };
+  };
+  second.continuity!.boardFactory = resumedFactory;
+  const resumedNow = await second.owner.call(rinNow, { scope: "proj-a" });
+  const resumedItem = resumedNow.personal.items.find((item) => item.kind === "workstream");
+  expect(resumedItem?.text).toContain("Workstream: Persisted workstream");
+  expect(resumedItem?.text).not.toContain("Interrupted");
+});
+
+test("default next-contact holds Continuity signals quietly through quiet hours with zero agent turns and zero sends", async () => {
+  const late = new Date(2026, 10, 20, 23, 30).getTime();
+  const w = await setupWorld({ withContinuity: true, start: late });
+  const sig: ContinuitySignalData = {
+    id: "sig-night-1",
+    rev: 1,
+    stream: "ws-acp",
+    detector: "return",
+    title: "Night signal",
+    why: "Return condition matched at night.",
+    refs: ["ev-night"],
+    trigger: "tr-night",
+    state: "visible",
+    until: null,
+    changedAt: late,
+  };
+  w.continuity!.signals.set(`proj-a\0${sig.id}`, sig);
+  await w.emitContinuity("continuity.signal.changed", signalEnvelope("proj-a", sig, "ev-night-1", late));
+  const key = continuityOccasionKey("proj-a", sig.id);
+  await eventually(() => w.host.db.client.select().from(rinOccasions).all().some((o) => o.key === key && o.status === "open"));
+  await eventually(async () => {
+    const held = await w.owner.call(rinAttention, { status: "held", detail: "full" });
+    return held.items?.some((item) => item.why === "next-contact" && item.until === "contact") ?? false;
+  });
+  const quietNow = await w.owner.call(rinNow, {});
+  expect(quietNow.personal.brief).toContain("Quiet hours active");
+  expect(quietNow.personal.items.some((item) => item.kind === "attention" && item.signalId === sig.id)).toBe(true);
+
+  // Even after quiet hours pass, a next-contact item stays held for contact instead of being pushed at night/background.
+  await w.clock.advance(9 * HOUR);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  expect(w.told).toEqual([]);
+  expect(w.sent).toEqual([]);
+  expect((await w.records("rin.attention.said")).length).toBe(0);
+
+  const nowRes = await w.owner.call(rinNow, {});
+  expect(nowRes.personal.items.some((item) => item.kind === "attention" && item.signalId === sig.id)).toBe(true);
+  const briefing = await w.owner.call(rinBriefing, { agent: "rin" });
+  expect(briefing.text).toContain("Night signal");
 });
 
 test("Section 12.1 migration & isolation invariants: zero DDL changes to rin_* tables and zero @niwa-labs/continuity imports", async () => {

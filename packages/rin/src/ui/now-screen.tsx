@@ -356,7 +356,13 @@ function SignalsGrid({
         }
 
         const kindLabel =
-          item.kind === "case" ? "Дело" : item.kind === "commitment" ? "Обязательство" : "От Рин";
+          item.kind === "case"
+            ? "Дело"
+            : item.kind === "commitment"
+              ? "Обязательство"
+              : item.kind === "workstream"
+                ? "Линия работы"
+                : "От Рин";
         return (
           <Card key={item.id} className="space-y-2 p-3.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -370,20 +376,26 @@ function SignalsGrid({
                   Посмотреть основания
                 </Button>
               ) : null}
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() =>
-                  nav.navigate(
-                    item.kind === "case"
-                      ? target.screen("rin.cases", { case: item.id })
-                      : target.screen("rin.attention", { item: item.id }),
-                  )
-                }
-              >
-                Открыть →
-              </Button>
+              {item.kind === "workstream" ? (
+                <Button type="button" size="sm" variant="ghost" onClick={() => onOpenStream(item.id)}>
+                  К линии →
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    nav.navigate(
+                      item.kind === "case"
+                        ? target.screen("rin.cases", { case: item.id })
+                        : target.screen("rin.attention", { item: item.id }),
+                    )
+                  }
+                >
+                  Открыть →
+                </Button>
+              )}
             </div>
           </Card>
         );

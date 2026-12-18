@@ -9,6 +9,7 @@ export type { RinCompositionOptions } from "./composition.ts";
 export { RinRefusal, rinPlugin } from "./plugin.ts";
 export type { RinOptions } from "./plugin.ts";
 export type { RinContinuityOptions } from "./continuity.ts";
+export type { ProactiveDeliveryMode, ProactiveDeliveryPolicy } from "./events.ts";
 export { CONTINUITY_READ_HANDS, CORE, HANDS, RIN_AGENT, coreDigest, rinDefinition, workText } from "./character.ts";
 export type { Core, RinDefinitionOptions } from "./character.ts";
 export { DEFAULT_CEILING, DEFAULT_QUIET, inQuietHours, quietEnds } from "./attention.ts";

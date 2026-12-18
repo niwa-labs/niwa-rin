@@ -198,7 +198,7 @@ export const ContinuityBoard = O({
 export type ContinuityBoard = z.output<typeof ContinuityBoard>;
 
 export const PersonalItem = O({
-  kind: E(["attention", "case", "commitment"]),
+  kind: E(["attention", "case", "commitment", "workstream"]),
   id: I,
   text: Short,
   signalId: I.nullable(),

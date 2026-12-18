@@ -53,7 +53,15 @@ import {
   rinNow,
   rinOverview,
 } from "./now-contracts.ts";
-import type { Now, NowIn, Personal, PersonalItem } from "./now-contracts.ts";
+import type { ContinuityWs, Now, NowIn, Personal, PersonalItem } from "./now-contracts.ts";
+import {
+  boundEventText,
+  eventOccasionKey,
+  isOptionalEventKey,
+  looksLikeChildText,
+  normalizeProactiveDelivery,
+} from "./events.ts";
+import type { ProactiveDeliveryMode, ProactiveDeliveryPolicy } from "./events.ts";
 import {
   AttentionDecided,
   OccasionId,
@@ -63,13 +71,15 @@ import {
 /** Options governing Rin's optional Continuity integration. */
 export interface RinContinuityOptions {
   /**
-   * Allow Continuity signals to notify `agent:rin` for `next-contact`/`now` decisions.
-   * Per Specification Section 5.2, MVP defaults to `false` (private card, max `"note"`).
+   * Delivery policy for optional plugin events (Continuity signals/workstreams, watch/triage anomalies,
+   * swarm attention). Default: `"next-contact"` — queue held for the owner's next contact, with no
+   * unsolicited agent turn or push. `"off"`/`false` keeps a private note only; `"now"`/`true` is the
+   * explicit opt-in proactive mode (quiet hours and the safety ceiling still apply).
    */
-  readonly proactiveDelivery?: boolean;
-  /** Wall-clock timeout budget in ms for reading `continuity.overview` inside `rin.now`/`rin.overview`. Default: 200. */
+  readonly proactiveDelivery?: ProactiveDeliveryPolicy;
+  /** Host-clock timeout budget in ms for reading `continuity.overview` inside `rin.now`/`rin.overview`. Default: 200. */
   readonly overviewTimeoutMs?: number;
-  /** Wall-clock timeout budget in ms for reading `continuity.overview` inside `rin.briefing`. Default: 200. */
+  /** Host-clock timeout budget in ms for reading `continuity.overview` inside `rin.briefing`. Default: 200. */
   readonly briefingTimeoutMs?: number;
 }
 
@@ -118,6 +128,7 @@ export interface ContinuityAdapterDeps {
   readonly options?: RinContinuityOptions;
   readonly quiet: QuietHours;
   readonly now: () => number;
+  readonly schedule: (at: number, fn: () => void | Promise<void>) => () => void;
   readonly whoIs: (caller: Caller) => "rin" | "owner" | "other";
   readonly journal: () => JournalReader | undefined;
   readonly cases: { readonly list: () => CaseRow[]; readonly hasOpenOccasion: (key: string) => boolean };
@@ -134,9 +145,14 @@ export interface ContinuityAdapterDeps {
   ) => ContinuityNoticeResult;
   readonly recordNoteFromHandler: (ctx: HandlerContext, occasion: OccasionId) => Promise<void>;
   readonly recordNoteFromService: (occasion: OccasionId) => void;
+  readonly queueHeldFromHandler: (ctx: HandlerContext, occasion: OccasionId, text: string) => Promise<void>;
+  readonly queueHeldFromService: (occasion: OccasionId, text: string) => void;
 }
 
 export interface ContinuityAdapter {
+  /** Normalized delivery policy (`"next-contact"` by default). */
+  readonly deliveryMode: ProactiveDeliveryMode;
+  /** True only for the explicit proactive opt-in (`"now"`). */
   readonly proactiveDelivery: boolean;
   /** Whether delivery of an occasion key is currently permitted (always true for non-continuity keys). */
   readonly isDeliveryAllowed: (key: string) => boolean;
@@ -286,7 +302,8 @@ function reasonForBoardFailure(kind: "unavailable" | "forbidden" | "timeout" | "
 
 export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapterDeps): ContinuityAdapter {
   const { quiet, now, whoIs, journal, cases } = deps;
-  const proactiveDelivery = deps.options?.proactiveDelivery === true;
+  const deliveryMode = normalizeProactiveDelivery(deps.options?.proactiveDelivery);
+  const proactiveDelivery = deliveryMode === "now";
   const overviewTimeoutMs = Math.max(1, Math.trunc(deps.options?.overviewTimeoutMs ?? DEFAULT_OVERVIEW_TIMEOUT_MS));
   const briefingTimeoutMs = Math.max(1, Math.trunc(deps.options?.briefingTimeoutMs ?? DEFAULT_BRIEFING_TIMEOUT_MS));
 
@@ -301,9 +318,28 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
   let pendingNowBump = false;
   let nowEmitChain: Promise<void> = Promise.resolve();
   let reconcileTail: Promise<void> = Promise.resolve();
+  let servingSince: number | undefined;
+  let startupStreams: Map<string, { readonly scope: string; readonly rev: number; readonly changedAt: number }> | undefined;
 
   const resolveKeyMeta = (key: string): { readonly scopeId: string; readonly signalId: string } | undefined =>
     keyMeta.get(key) ?? parseContinuityOccasionKey(key);
+
+  const scopeOfOccasionKey = (key: string): string | undefined => {
+    const meta = resolveKeyMeta(key);
+    if (meta !== undefined) return meta.scopeId;
+    if (key.startsWith("continuity-ws:")) {
+      const rest = key.slice("continuity-ws:".length);
+      const separator = rest.lastIndexOf("/");
+      if (separator > 0) return rest.slice(0, separator);
+    }
+    return undefined;
+  };
+
+  const scopeMatches = (key: string | undefined, scope: string | undefined): boolean => {
+    if (scope === undefined || key === undefined) return true;
+    const keyScope = scopeOfOccasionKey(key);
+    return keyScope === undefined || keyScope === scope || keyScope === scope.toLowerCase();
+  };
 
   const isDeliveryAllowed = (key: string): boolean => {
     if (!isContinuityKey(key)) return true;
@@ -363,15 +399,21 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
 
     let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelTimer: (() => void) | undefined;
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
+      const fire = (): void => {
         timedOut = true;
         controller.abort();
         const err = new Error("timeout");
         err.name = "AbortError";
         reject(err);
-      }, timeoutMs);
+      };
+      try {
+        // The host clock owns every timeout so virtual-clock timelines fire deterministically.
+        cancelTimer = deps.schedule(now() + timeoutMs, fire);
+      } catch {
+        queueMicrotask(fire);
+      }
     });
 
     const invoke = async (): Promise<O> => {
@@ -398,7 +440,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     } catch (error) {
       return { ok: false, kind: classifyCallError(error, timedOut) };
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      cancelTimer?.();
       outerSignal?.removeEventListener("abort", onOuterAbort);
     }
   };
@@ -458,11 +500,19 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
 
       if (result.duplicate === true) return;
 
-      if (!proactiveDelivery && result.status === "opened" && result.occasion !== undefined) {
-        if (handlerCtx !== undefined) {
-          await deps.recordNoteFromHandler(handlerCtx, result.occasion);
-        } else {
-          deps.recordNoteFromService(result.occasion);
+      if ((result.status === "opened" || result.status === "repeated") && result.occasion !== undefined) {
+        if (deliveryMode === "next-contact") {
+          if (handlerCtx !== undefined) {
+            await deps.queueHeldFromHandler(handlerCtx, result.occasion, noticeInput.text);
+          } else {
+            deps.queueHeldFromService(result.occasion, noticeInput.text);
+          }
+        } else if (deliveryMode === "off" && result.status === "opened") {
+          if (handlerCtx !== undefined) {
+            await deps.recordNoteFromHandler(handlerCtx, result.occasion);
+          } else {
+            deps.recordNoteFromService(result.occasion);
+          }
         }
       }
       return;
@@ -560,17 +610,79 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     return run;
   };
 
+  // ---- Active / interrupted workstream classification (shared by briefing and rin.now) ----------------------
+
+  interface WorkstreamView {
+    readonly ws: ContinuityWs;
+    readonly interrupted: boolean;
+  }
+
+  const workstreamViews = (board: ContinuityBoard, scope?: string): WorkstreamView[] => {
+    const since = servingSince ?? safeEpoch(now());
+    return board.streams.items
+      .filter((ws) => ws.state === "provisional" || ws.state === "active" || ws.state === "waiting")
+      .filter((ws) => scope === undefined || ws.scope === scope)
+      .filter((ws) => !looksLikeChildText(ws.id, ws.title, ws.goal, ws.delta?.text ?? ""))
+      .map((ws) => {
+        const snapshot = startupStreams?.get(`${ws.scope}\0${ws.id}`);
+        const previouslyActive = ws.state === "active" || ws.state === "waiting";
+        const interrupted =
+          previouslyActive &&
+          (ws.changedAt < since ||
+            (snapshot !== undefined &&
+              snapshot.scope === ws.scope &&
+              snapshot.rev === ws.rev &&
+              snapshot.changedAt === ws.changedAt));
+        return { ws, interrupted };
+      })
+      .sort((a, b) => b.ws.changedAt - a.ws.changedAt || a.ws.id.localeCompare(b.ws.id));
+  };
+
   // ---- Deterministic Personal projection + `rin.now` / `rin.overview` ---------------------------------------
+
+  interface RankedPersonalItem {
+    readonly item: PersonalItem;
+    readonly rank: number;
+  }
+
+  interface PersonalBase {
+    readonly asOf: number;
+    readonly attentionEntries: RankedPersonalItem[];
+    readonly caseEntries: RankedPersonalItem[];
+    readonly commitmentEntries: RankedPersonalItem[];
+    readonly heldCount: number;
+  }
 
   const buildBrief = (
     asOf: number,
-    counts: { readonly attention: number; readonly cases: number; readonly commitments: number; readonly held: number },
+    counts: {
+      readonly attention: number;
+      readonly activeWorkstreams: number;
+      readonly interruptedWorkstreams: number;
+      readonly cases: number;
+      readonly commitments: number;
+      readonly held: number;
+    },
   ): string | null => {
-    const total = counts.attention + counts.cases + counts.commitments;
+    const total = counts.attention + counts.activeWorkstreams + counts.interruptedWorkstreams + counts.cases + counts.commitments;
     if (total === 0) return null;
     const parts: string[] = [];
     if (counts.attention > 0) {
       parts.push(counts.attention === 1 ? "1 attention item" : `${String(counts.attention)} attention items`);
+    }
+    if (counts.interruptedWorkstreams > 0) {
+      parts.push(
+        counts.interruptedWorkstreams === 1
+          ? "1 interrupted workstream"
+          : `${String(counts.interruptedWorkstreams)} interrupted workstreams`,
+      );
+    }
+    if (counts.activeWorkstreams > 0) {
+      parts.push(
+        counts.activeWorkstreams === 1
+          ? "1 active workstream"
+          : `${String(counts.activeWorkstreams)} active workstreams`,
+      );
     }
     if (counts.cases > 0) {
       parts.push(counts.cases === 1 ? "1 open case" : `${String(counts.cases)} open cases`);
@@ -585,13 +697,13 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     return toShort(summary);
   };
 
-  const buildPersonal = async (
+  const collectPersonalBase = async (
     caller: Caller,
     step: ActionStep,
     input: NowIn,
+    asOf: number,
     outerSignal?: AbortSignal,
-  ): Promise<Personal> => {
-    const asOf = safeEpoch(now());
+  ): Promise<PersonalBase> => {
     const heldRows = listAttentionItemsPage(api.db.client, { statuses: ["held", "sending"], limit: 50 });
     const openOccasions = listOpenOccasions(api.db.client);
     const openCases = cases.list();
@@ -599,15 +711,16 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     const occasionById = new Map(openOccasions.map((o) => [o.occasion, o]));
     const coveredOccasions = new Set<string>();
 
-    const attentionEntries: Array<{ readonly item: PersonalItem; readonly rank: number }> = [];
+    const attentionEntries: RankedPersonalItem[] = [];
     let heldCount = 0;
 
     for (const row of heldRows) {
       if (row.subject.kind === "occasion") {
         const occ = occasionById.get(row.subject.occasion) ?? getOccasion(api.db.client, row.subject.occasion);
         if (occ !== undefined && isCaseKey(occ.key) && !cases.hasOpenOccasion(occ.key)) continue;
+        if (occ !== undefined && isOptionalEventKey(occ.key) && looksLikeChildText(row.text)) continue;
         const meta = occ === undefined ? undefined : resolveKeyMeta(occ.key);
-        if (input.scope !== undefined && meta !== undefined && meta.scopeId !== input.scope) continue;
+        if (!scopeMatches(occ?.key, input.scope)) continue;
         coveredOccasions.add(row.subject.occasion);
         if (row.status === "held") heldCount += 1;
         const signalId = meta?.signalId ?? linkedPromiseSignalForText(row.text, input.scope);
@@ -641,8 +754,9 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
       if (coveredOccasions.has(occ.occasion)) continue;
       if (occ.decision === "silent") continue;
       if (isCaseKey(occ.key)) continue;
+      if (isOptionalEventKey(occ.key) && looksLikeChildText(occ.text)) continue;
       const meta = resolveKeyMeta(occ.key);
-      if (input.scope !== undefined && meta !== undefined && meta.scopeId !== input.scope) continue;
+      if (!scopeMatches(occ.key, input.scope)) continue;
       const signalId = meta?.signalId ?? linkedPromiseSignalForText(`${occ.key} ${occ.text}`, input.scope);
       attentionEntries.push({
         rank: 1,
@@ -656,8 +770,8 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
       });
     }
 
-    const caseEntries: Array<{ readonly item: PersonalItem; readonly rank: number }> = openCases.map((c) => ({
-      rank: c.due <= asOf ? 2 : 3,
+    const caseEntries: RankedPersonalItem[] = openCases.map((c) => ({
+      rank: c.due <= asOf ? 4 : 5,
       item: {
         kind: "case",
         id: c.case,
@@ -667,7 +781,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
       },
     }));
 
-    const commitmentEntries: Array<{ readonly item: PersonalItem; readonly rank: number }> = [];
+    const commitmentEntries: RankedPersonalItem[] = [];
     if (api.actionMeta(String(commitmentList.name)) !== undefined) {
       const comResult = await callAsCallerWithTimeout<unknown>(
         caller,
@@ -687,7 +801,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
                 ? linked.signalId
                 : null;
             commitmentEntries.push({
-              rank: com.status === "due" ? 2 : 4,
+              rank: com.status === "due" ? 4 : 6,
               item: {
                 kind: "commitment",
                 id: com.id,
@@ -701,27 +815,73 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
       }
     }
 
-    const all = [...attentionEntries, ...caseEntries, ...commitmentEntries];
+    return { asOf, attentionEntries, caseEntries, commitmentEntries, heldCount };
+  };
+
+  const finalizePersonal = (
+    base: PersonalBase,
+    board: ContinuityBoard | undefined,
+    input: NowIn,
+  ): Personal => {
+    const childStreamIds = new Set<string>();
+    const childSignalIds = new Set<string>();
+    if (board !== undefined) {
+      for (const ws of board.streams.items) {
+        if (looksLikeChildText(ws.id, ws.title, ws.goal, ws.delta?.text ?? "")) childStreamIds.add(ws.id);
+      }
+      for (const sig of board.attention.items) {
+        if (childStreamIds.has(sig.stream) || looksLikeChildText(sig.stream, sig.title, sig.why)) {
+          childSignalIds.add(sig.id);
+        }
+      }
+    }
+    const attentionEntries = base.attentionEntries.filter(
+      (entry) => entry.item.signalId === null || !childSignalIds.has(entry.item.signalId),
+    );
+
+    const workstreamEntries: RankedPersonalItem[] = [];
+    if (board !== undefined) {
+      const visibleSignals = board.attention.items;
+      for (const view of workstreamViews(board, input.scope)) {
+        const detail = view.ws.delta?.text ?? view.ws.goal;
+        const prefix = view.interrupted ? "Interrupted workstream: " : "Workstream: ";
+        const linked = visibleSignals.find((sig) => sig.stream === view.ws.id);
+        workstreamEntries.push({
+          rank: view.interrupted ? 2 : 3,
+          item: {
+            kind: "workstream",
+            id: view.ws.id,
+            text: toShort(`${prefix}${view.ws.title} — ${detail}`),
+            signalId: linked?.id ?? null,
+            at: safeEpoch(view.ws.changedAt),
+          },
+        });
+      }
+    }
+
+    const all = [...attentionEntries, ...workstreamEntries, ...base.caseEntries, ...base.commitmentEntries];
     all.sort((a, b) => {
       if (a.rank !== b.rank) return a.rank - b.rank;
-      if (a.rank <= 1) {
-        if (b.item.at !== a.item.at) return b.item.at - a.item.at;
-      } else {
-        if (a.item.at !== b.item.at) return a.item.at - b.item.at;
+      const descending = a.rank <= 3;
+      if (a.item.at !== b.item.at) {
+        return descending ? b.item.at - a.item.at : a.item.at - b.item.at;
       }
       return a.item.id.localeCompare(b.item.id);
     });
 
     const maxItems = Math.min(input.limit, 10);
     const items = all.slice(0, maxItems).map((entry) => entry.item);
-    const brief = buildBrief(asOf, {
+    const activeWorkstreams = workstreamEntries.filter((entry) => entry.rank === 3).length;
+    const interruptedWorkstreams = workstreamEntries.filter((entry) => entry.rank === 2).length;
+    const brief = buildBrief(base.asOf, {
       attention: attentionEntries.length,
-      cases: caseEntries.length,
-      commitments: commitmentEntries.length,
-      held: heldCount,
+      activeWorkstreams,
+      interruptedWorkstreams,
+      cases: base.caseEntries.length,
+      commitments: base.commitmentEntries.length,
+      held: base.heldCount,
     });
-
-    return { asOf, brief, items };
+    return { asOf: base.asOf, brief, items };
   };
 
   const handleNow = async (input: NowIn, ctx: ActionContext): Promise<Now> => {
@@ -729,28 +889,28 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
       throw new RinFaultError("FORBIDDEN", "Only the owner can read Rin's personal overview");
     }
 
+    const asOf = safeEpoch(now());
     const overviewInput = {
       ...(input.scope === undefined ? {} : { scope: input.scope }),
       ...(input.since === undefined ? {} : { since: input.since }),
       limit: input.limit,
     };
 
-    const [personal, boardResult] = await Promise.all([
-      buildPersonal(ctx.caller, ctx.step, input, ctx.signal),
-      callAsCallerWithTimeout<unknown>(
-        ctx.caller,
-        ctx.step,
-        CONTINUITY_OVERVIEW_ACTION,
-        overviewInput,
-        overviewTimeoutMs,
-        ctx.signal,
-      ),
-    ]);
+    const boardPromise = callAsCallerWithTimeout<unknown>(
+      ctx.caller,
+      ctx.step,
+      CONTINUITY_OVERVIEW_ACTION,
+      overviewInput,
+      overviewTimeoutMs,
+      ctx.signal,
+    );
+    const base = await collectPersonalBase(ctx.caller, ctx.step, input, asOf, ctx.signal);
+    const boardResult = await boardPromise;
 
     if (!boardResult.ok) {
       return {
         availability: "personal-only",
-        personal,
+        personal: finalizePersonal(base, undefined, input),
         board: null,
         reason: reasonForBoardFailure(boardResult.kind),
       };
@@ -760,7 +920,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     if (!parsedBoard.success) {
       return {
         availability: "personal-only",
-        personal,
+        personal: finalizePersonal(base, undefined, input),
         board: null,
         reason: "Continuity board response was invalid",
       };
@@ -768,7 +928,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
 
     return {
       availability: "ready",
-      personal,
+      personal: finalizePersonal(base, parsedBoard.data, input),
       board: parsedBoard.data,
     };
   };
@@ -799,23 +959,77 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
     api.recordType("continuity.view.changed") ?? record("continuity.view.changed", z.unknown());
 
   api.on(signalChangedType, { id: "continuity-signal" }, async (rawData, ctx) => {
-    const parsed = ContinuitySignalChangedEnvelope.safeParse(rawData);
-    if (!parsed.success) return;
-    await syncSignal(parsed.data.scopeId, parsed.data.entityId, ctx);
+    try {
+      const parsed = ContinuitySignalChangedEnvelope.safeParse(rawData);
+      if (!parsed.success) return;
+      await syncSignal(parsed.data.scopeId, parsed.data.entityId, ctx);
+    } catch {
+      // Optional Continuity failures never break Rin.
+    }
   });
 
   api.on(viewChangedType, { id: "continuity-view" }, async (rawData, ctx) => {
-    const parsed = ContinuityViewChangedEnvelope.safeParse(rawData);
-    if (!parsed.success) return;
-    if (continuityUnavailable || parsed.data.data.sections.includes("attention")) {
-      await reconcileContinuityOccasions(ctx);
+    try {
+      const parsed = ContinuityViewChangedEnvelope.safeParse(rawData);
+      if (!parsed.success) return;
+      if (continuityUnavailable || parsed.data.data.sections.includes("attention")) {
+        await reconcileContinuityOccasions(ctx);
+      }
+    } catch {
+      // Optional Continuity failures never break Rin.
     }
   });
+
+  /** Re-open stale active workstreams as occasions after a host restart, idempotently by verified rev. */
+  const syncStaleWorkstreams = async (captureStartup: boolean): Promise<void> => {
+    if (!serving || !api.db.open || servingSince === undefined) return;
+    if (api.actionMeta(String(CONTINUITY_OVERVIEW_ACTION)) === undefined) return;
+    let raw: unknown;
+    try {
+      raw = await api.call<unknown, unknown>(CONTINUITY_OVERVIEW_ACTION, { limit: 10 });
+    } catch {
+      return;
+    }
+    const parsed = ContinuityBoard.safeParse(raw);
+    if (!parsed.success) return;
+    if (captureStartup && startupStreams === undefined) {
+      // Remember which streams were already active at the host boundary, so a same-clock restart
+      // still surfaces them while newly created or resumed streams are never marked interrupted.
+      const snapshot = new Map<string, { readonly scope: string; readonly rev: number; readonly changedAt: number }>();
+      for (const ws of parsed.data.streams.items) {
+        if (ws.state !== "active" && ws.state !== "waiting") continue;
+        snapshot.set(`${ws.scope}\0${ws.id}`, { scope: ws.scope, rev: ws.rev, changedAt: ws.changedAt });
+      }
+      startupStreams = snapshot;
+    }
+    for (const view of workstreamViews(parsed.data).filter((one) => one.interrupted)) {
+      if (!serving || !api.db.open) return;
+      const ws = view.ws;
+      const detail = ws.delta?.text ?? ws.goal;
+      const text = boundEventText(`Interrupted Continuity workstream: ${ws.title}. ${detail}`);
+      const result = deps.noticeFromService(
+        { key: eventOccasionKey("continuity-ws", ws.scope, ws.id), kind: "workstream", text },
+        { kind: "niwa", by: "continuity" },
+        `continuity:workstream:${ws.scope}:${ws.id}:${String(ws.rev)}:${String(ws.changedAt)}`,
+      );
+      if (result.duplicate === true || result.status !== "opened" || result.occasion === undefined) continue;
+      if (deliveryMode === "next-contact") {
+        deps.queueHeldFromService(result.occasion, text);
+      } else if (deliveryMode === "off") {
+        deps.recordNoteFromService(result.occasion);
+      }
+    }
+  };
 
   // ---- Lifecycle: commit watcher for `rin.now.changed`, host composition changes, startup reconcile ---------
 
   api.service(() => {
     serving = true;
+    try {
+      servingSince = safeEpoch(now());
+    } catch {
+      servingSince = undefined;
+    }
     if (api.db.open) {
       const openContinuity = listOpenOccasions(api.db.client).filter((occ) => isContinuityKey(occ.key));
       if (api.actionMeta(String(CONTINUITY_SIGNAL_GET_ACTION)) === undefined) {
@@ -841,13 +1055,17 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
       if (personalChanged) scheduleNowChanged();
       if (compositionChanged) {
         queueMicrotask(() => {
-          void reconcileContinuityOccasions();
+          void reconcileContinuityOccasions()
+            .then(() => syncStaleWorkstreams(false))
+            .catch(() => undefined);
         });
       }
     });
 
     queueMicrotask(() => {
-      void reconcileContinuityOccasions();
+      void reconcileContinuityOccasions()
+        .then(() => syncStaleWorkstreams(true))
+        .catch(() => undefined);
     });
 
     return async () => {
@@ -861,7 +1079,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
 
   const verifyBeforeSay = async (ctx: HandlerContext, occasionKey: string): Promise<"send" | "drop" | "hold"> => {
     if (!isContinuityKey(occasionKey)) return "send";
-    if (!proactiveDelivery) return "drop";
+    if (deliveryMode !== "now") return deliveryMode === "off" ? "drop" : "hold";
     if (!isDeliveryAllowed(occasionKey)) return "hold";
     const meta = resolveKeyMeta(occasionKey);
     if (meta === undefined) return "hold";
@@ -880,41 +1098,116 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
   // ---- Concise bounded Continuity section for `rin.briefing` ------------------------------------------------
 
   const briefingSection = async (ctx: ActionContext): Promise<string> => {
-    if (api.actionMeta(String(CONTINUITY_OVERVIEW_ACTION)) === undefined) return "";
-    const result = await callAsCallerWithTimeout<unknown>(
-      ctx.caller,
-      ctx.step,
-      CONTINUITY_OVERVIEW_ACTION,
-      { limit: 5 },
-      briefingTimeoutMs,
-      ctx.signal,
-    );
-    if (!result.ok) return "";
-    const parsed = ContinuityBoard.safeParse(result.value);
-    if (!parsed.success) return "";
-
-    const board = parsed.data;
     const blocks: string[] = [];
-
-    if (board.streams.items.length > 0) {
-      const lines = [
-        "Active Continuity workstreams:",
-        ...board.streams.items.slice(0, 5).map((ws) => {
-          const detail = ws.delta !== null ? ws.delta.text : ws.goal;
-          return `- ${compactLine(ws.title, 80)} [${ws.state}]: ${compactLine(detail, 140)}`;
-        }),
-      ];
-      blocks.push(lines.join("\n"));
+    let board: ContinuityBoard | undefined;
+    if (api.actionMeta(String(CONTINUITY_OVERVIEW_ACTION)) !== undefined) {
+      const result = await callAsCallerWithTimeout<unknown>(
+        ctx.caller,
+        ctx.step,
+        CONTINUITY_OVERVIEW_ACTION,
+        { limit: 10 },
+        briefingTimeoutMs,
+        ctx.signal,
+      );
+      if (result.ok) {
+        const parsed = ContinuityBoard.safeParse(result.value);
+        if (parsed.success) board = parsed.data;
+      }
     }
 
-    if (board.attention.items.length > 0) {
-      const lines = [
-        "Visible Continuity signals:",
-        ...board.attention.items.slice(0, 5).map(
-          (sig) => `- [${sig.detector}] ${compactLine(sig.title, 80)}: ${compactLine(sig.why, 140)}`,
-        ),
-      ];
-      blocks.push(lines.join("\n"));
+    if (board !== undefined) {
+      const views = workstreamViews(board);
+      const interrupted = views.filter((view) => view.interrupted);
+      const active = views.filter((view) => !view.interrupted);
+      if (interrupted.length > 0) {
+        blocks.push(
+          [
+            "Interrupted Continuity workstreams:",
+            ...interrupted.slice(0, 5).map(({ ws }) => {
+              const detail = ws.delta !== null ? ws.delta.text : ws.goal;
+              return `- ${compactLine(ws.title, 80)} [interrupted, ${ws.state}]: ${compactLine(detail, 140)}`;
+            }),
+          ].join("\n"),
+        );
+      }
+      if (active.length > 0) {
+        blocks.push(
+          [
+            "Active Continuity workstreams:",
+            ...active.slice(0, 5).map(({ ws }) => {
+              const detail = ws.delta !== null ? ws.delta.text : ws.goal;
+              return `- ${compactLine(ws.title, 80)} [${ws.state}]: ${compactLine(detail, 140)}`;
+            }),
+          ].join("\n"),
+        );
+      }
+
+      const childStreams = new Set(
+        board.streams.items
+          .filter((ws) => looksLikeChildText(ws.id, ws.title, ws.goal, ws.delta?.text ?? ""))
+          .map((ws) => ws.id),
+      );
+      const signals = board.attention.items.filter(
+        (sig) =>
+          !childStreams.has(sig.stream) && !looksLikeChildText(sig.stream, sig.title, sig.why),
+      );
+      if (signals.length > 0) {
+        blocks.push(
+          [
+            "Visible Continuity signals:",
+            ...signals.slice(0, 5).map(
+              (sig) => `- [${sig.detector}] ${compactLine(sig.title, 80)}: ${compactLine(sig.why, 140)}`,
+            ),
+          ].join("\n"),
+        );
+      }
+    }
+
+    if (api.actionMeta(String(commitmentList.name)) !== undefined) {
+      const comResult = await callAsCallerWithTimeout<unknown>(
+        ctx.caller,
+        ctx.step,
+        commitmentList.name,
+        { activeOnly: true, limit: 5 },
+        Math.min(briefingTimeoutMs, 150),
+        ctx.signal,
+      );
+      if (comResult.ok) {
+        const parsed = commitmentList.output.safeParse(comResult.value);
+        if (parsed.success && parsed.data.items.length > 0) {
+          blocks.push(
+            [
+              "Active commitments:",
+              ...parsed.data.items.slice(0, 5).map((com) => {
+                const due = com.due === undefined ? "" : ` · due ${new Date(com.due).toISOString()}`;
+                return `- ${com.id} · ${compactLine(com.description, 120)}${due}`;
+              }),
+            ].join("\n"),
+          );
+        }
+      }
+    }
+
+    if (api.db.open) {
+      const held = listAttentionItemsPage(api.db.client, { statuses: ["held", "sending"], limit: 100 });
+      const covered = new Set<string>();
+      for (const row of held) {
+        if (row.subject.kind === "occasion") covered.add(row.subject.occasion);
+      }
+      const pending = listOpenOccasions(api.db.client).filter(
+        (occ) =>
+          (occ.key.startsWith("swarm:") || occ.kind === "swarm" || occ.kind === "decision") &&
+          occ.decision !== "silent" &&
+          !covered.has(occ.occasion),
+      );
+      if (pending.length > 0) {
+        const lines = [
+          "Pending swarm and decision items:",
+          ...pending.slice(0, 5).map((occ) => `- ${compactLine(occ.text, 140)}`),
+        ];
+        if (pending.length > 5) lines.push(`(${String(pending.length - 5)} more pending items)`);
+        blocks.push(lines.join("\n"));
+      }
     }
 
     if (blocks.length === 0) return "";
@@ -930,6 +1223,7 @@ export function installContinuityAdapter(api: PluginApi, deps: ContinuityAdapter
   };
 
   return {
+    deliveryMode,
     proactiveDelivery,
     isDeliveryAllowed,
     verifyBeforeSay,
